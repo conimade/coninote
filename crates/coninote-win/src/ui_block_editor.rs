@@ -1649,8 +1649,11 @@ fn draw_styled_text(
         line_h
     };
     let yoff = ((line_h - base_h) * 0.45).max(0.0);
-    let fmt = StringFormat::new();
-    fmt.set_flags(FORMAT_FLAGS_NO_WRAP | FORMAT_FLAGS_MEASURE_TRAILING_SPACES);
+    // Draw with the same generic-typographic metrics used by `text_w` /
+    // `measure_range`; the default GDI+ format adds a horizontal inset that
+    // shifts glyphs right of their measured x (and makes the caret overlap).
+    let fmt = StringFormat::typographic();
+    fmt.set_flags(fmt.get_flags() | FORMAT_FLAGS_NO_WRAP | FORMAT_FLAGS_MEASURE_TRAILING_SPACES);
     fmt.set_hotkey_prefix(HOTKEY_PREFIX_NONE);
 
     for li in 0..l.lines.len() {

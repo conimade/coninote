@@ -364,8 +364,16 @@ impl StringFormat {
         StringFormat { ptr }
     }
     pub fn typographic() -> StringFormat {
-        let mut ptr = std::ptr::null_mut();
-        unsafe { gp::GdipStringFormatGetGenericTypographic(&mut ptr) };
+        // Clone the shared generic-typographic format: the clone is owned by this
+        // wrapper (and deleted on Drop), so we never delete GDI+'s shared object.
+        let mut base: *mut gp::GpStringFormat = std::ptr::null_mut();
+        let mut ptr: *mut gp::GpStringFormat = std::ptr::null_mut();
+        unsafe {
+            gp::GdipStringFormatGetGenericTypographic(&mut base);
+            if !base.is_null() && gp::GdipCloneStringFormat(base, &mut ptr) != gp::Ok {
+                ptr = std::ptr::null_mut();
+            }
+        }
         StringFormat { ptr }
     }
     pub fn get_flags(&self) -> i32 {

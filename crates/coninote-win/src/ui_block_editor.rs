@@ -652,6 +652,18 @@ impl BlockLayout {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+struct DocPoint {
+    block: i32,
+    pos: i32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DocRange {
+    anchor: DocPoint,
+    focus: DocPoint,
+}
+
 struct Editor {
     doc: BlockDocument,
     layouts: Vec<BlockLayout>,
@@ -667,6 +679,8 @@ struct Editor {
     cur: usize,
     selected_block: bool,
     whole_selected: bool,
+    doc_sel: Option<DocRange>,
+    drag_origin: DocPoint,
     cell_row: i32,
     cell_col: i32,
     anchor: i32,
@@ -707,6 +721,8 @@ impl Editor {
             cur: 0,
             selected_block: false,
             whole_selected: false,
+            doc_sel: None,
+            drag_origin: DocPoint::default(),
             cell_row: -1,
             cell_col: 0,
             anchor: 0,
@@ -1312,6 +1328,257 @@ fn content_height(gr: &Graphics) -> f32 {
     total + SF(48.0)
 }
 
+fn layout_block_text(md: &str) -> String {
+    let mut out = String::new();
+    for r in BlockDocument::parse_inline(md) {
+        out.push_str(&r.text);
+    }
+    out
+}
+
+fn block_plain_u16(block: i32) -> Vec<u16> {
+    let e = ed();
+    if block < 0 {
+        return to_utf16(&e.doc.title);
+    }
+    let idx = block as usize;
+    if idx >= e.doc.blocks.len() {
+        return Vec::new();
+    }
+    let b = &e.doc.blocks[idx];
+    match b.block_type {
+        BlockType::Paragraph
+        | BlockType::Heading1
+        | BlockType::Heading2
+        | BlockType::Heading3
+        | BlockType::Bullet
+        | BlockType::Numbered
+        | BlockType::Todo
+        | BlockType::Quote => to_utf16(&layout_block_text(&b.text)),
+        BlockType::Code => to_utf16(&b.text),
+        BlockType::Math => {
+            if e.target == TARGET_BLOCK && e.cur == idx {
+                to_utf16(&b.text)
+            } else {
+                let text = b
+                    .text
+                    .split('\n')
+                    .map(|l| coninote_core::pretty_latex(l))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                to_utf16(&text)
+            }
+        }
+        BlockType::Image => to_utf16(&b.text),
+        BlockType::Divider => to_utf16("---"),
+        BlockType::Table => {
+            let mut rows: Vec<String> = Vec::new();
+            if !b.headers.is_empty() {
+                rows.push(
+                    b.headers
+                        .iter()
+                        .map(|c| inline_plain_text(c))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
+            for row in &b.rows {
+                rows.push(
+                    row.iter()
+                        .map(|c| inline_plain_text(c))
+                        .collect::<Vec<_>>()
+                        .join(" | "),
+                );
+            }
+            to_utf16(&rows.join("\r\n"))
+        }
+    }
+}
+
+fn clamp_doc_point(p: DocPoint) -> DocPoint {
+    let len = block_plain_u16(p.block).len() as i32;
+    DocPoint {
+        block: p.block,
+        pos: p.pos.max(0).min(len),
+    }
+}
+
+fn doc_sel_range() -> Option<(DocPoint, DocPoint)> {
+    let r = ed().doc_sel?;
+    let a = clamp_doc_point(r.anchor);
+    let b = clamp_doc_point(r.focus);
+    if (a.block, a.pos) <= (b.block, b.pos) {
+        Some((a, b))
+    } else {
+        Some((b, a))
+    }
+}
+
+fn doc_sel_range_in_block(block: i32) -> Option<(i32, i32)> {
+    let (a, b) = doc_sel_range()?;
+    if block < a.block || block > b.block {
+        return None;
+    }
+    let len = block_plain_u16(block).len() as i32;
+    let start = if block == a.block { a.pos } else { 0 };
+    let end = if block == b.block { b.pos } else { len };
+    if end > start {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+fn doc_selected_text() -> Vec<u16> {
+    let Some((a, b)) = doc_sel_range() else {
+        return Vec::new();
+    };
+    if a.block == b.block {
+        let t = block_plain_u16(a.block);
+        let from = (a.pos.max(0) as usize).min(t.len());
+        let to = (b.pos.max(0) as usize).min(t.len());
+        if to > from {
+            return t[from..to].to_vec();
+        }
+        return Vec::new();
+    }
+    let mut out: Vec<u16> = Vec::new();
+    let mut first = true;
+    if a.block < 0 {
+        let t = block_plain_u16(-1);
+        let from = (a.pos.max(0) as usize).min(t.len());
+        out.extend_from_slice(&t[from..]);
+        first = false;
+    }
+    let start_block = if a.block < 0 { 0 } else { a.block };
+    for bi in start_block..=b.block {
+        let t = block_plain_u16(bi);
+        let from = if bi == a.block {
+            (a.pos.max(0) as usize).min(t.len())
+        } else {
+            0
+        };
+        let to = if bi == b.block {
+            (b.pos.max(0) as usize).min(t.len())
+        } else {
+            t.len()
+        };
+        let to = to.max(from);
+        if !first {
+            out.push(13);
+            out.push(10);
+        }
+        out.extend_from_slice(&t[from..to]);
+        first = false;
+    }
+    out
+}
+
+fn doc_point_for_hit(h: &EditorHit, origin: Option<DocPoint>) -> Option<DocPoint> {
+    let blen = |b: i32| block_plain_u16(b).len() as i32;
+    let pt = match h.kind {
+        1 => {
+            let len = blen(-1);
+            DocPoint {
+                block: -1,
+                pos: h.pos.max(0).min(len),
+            }
+        }
+        2 => {
+            let bi = h.block as i32;
+            let len = blen(bi);
+            DocPoint {
+                block: bi,
+                pos: h.pos.max(0).min(len),
+            }
+        }
+        3 | 4 | 5 => {
+            let bi = h.block as i32;
+            let len = blen(bi);
+            let pos = match origin {
+                Some(o) if o.block > bi => 0,
+                _ => len,
+            };
+            DocPoint { block: bi, pos }
+        }
+        11 => {
+            let n = ed().doc.blocks.len();
+            if n == 0 {
+                DocPoint {
+                    block: -1,
+                    pos: blen(-1),
+                }
+            } else {
+                let bi = (n - 1) as i32;
+                DocPoint {
+                    block: bi,
+                    pos: blen(bi),
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(pt)
+}
+
+fn current_selection_anchor_doc() -> Option<DocPoint> {
+    let e = ed();
+    if e.whole_selected {
+        return None;
+    }
+    if let Some(r) = e.doc_sel {
+        return Some(r.anchor);
+    }
+    match e.target {
+        TARGET_TITLE => Some(DocPoint {
+            block: -1,
+            pos: e.anchor,
+        }),
+        TARGET_BLOCK => Some(DocPoint {
+            block: e.cur as i32,
+            pos: e.anchor,
+        }),
+        _ => None,
+    }
+}
+
+fn collapse_doc_sel_to_focus() -> bool {
+    let focus = match ed().doc_sel {
+        Some(r) => r.focus,
+        None => return false,
+    };
+    ed().doc_sel = None;
+    let pt = clamp_doc_point(focus);
+    if pt.block < 0 {
+        focus_title_impl(false);
+        let n = ed().buf.text.len() as i32;
+        let p = pt.pos.max(0).min(n);
+        ed().anchor = p;
+        ed().caret = p;
+        invalidate_editor();
+        return true;
+    }
+    let idx = pt.block as usize;
+    if idx < ed().doc.blocks.len() {
+        let bt = ed().doc.blocks[idx].block_type;
+        if bt == BlockType::Table {
+            if !ed().doc.blocks[idx].headers.is_empty() {
+                focus_cell_impl(idx, -1, 0, 0);
+            } else if !ed().doc.blocks[idx].rows.is_empty() {
+                focus_cell_impl(idx, 0, 0, 0);
+            }
+        } else if bt == BlockType::Divider {
+            ed().target = TARGET_NONE;
+            ed().selected_block = true;
+            ed().cur = idx;
+        } else {
+            focus_block_impl(idx, pt.pos);
+        }
+    }
+    invalidate_editor();
+    true
+}
+
 struct TableChips {
     x: [f32; 3],
     w: [f32; 3],
@@ -1571,7 +1838,25 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
     let is_active_block = ed().target == TARGET_BLOCK && ed().cur == idx;
     let is_selected = (ed().selected_block && ed().cur == idx || ed().whole_selected)
         && ed().target == TARGET_NONE;
-    let act = make_active(is_active_block);
+    let doc_block_sel = if ed().doc_sel.is_some() {
+        doc_sel_range_in_block(idx as i32)
+    } else {
+        None
+    };
+    let doc_selected_block = doc_block_sel.is_some();
+    let mut act = make_active(is_active_block && ed().doc_sel.is_none());
+    if let Some((sa, sb)) = doc_block_sel {
+        let blen = block_plain_u16(idx as i32).len() as i32;
+        let sa = sa.max(0).min(blen);
+        let sb = sb.max(0).min(blen);
+        if sb > sa {
+            act.on = true;
+            act.sel_a = sa;
+            act.sel_b = sb;
+            act.caret_pos = 0;
+            act.show_caret = false;
+        }
+    }
     let comp: Vec<u16> = if is_active_block {
         ed().comp_text.clone()
     } else {
@@ -1582,6 +1867,14 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
         &e.layouts[idx] as *const BlockLayout
     };
     let l: &BlockLayout = unsafe { &*lp };
+    if act.on {
+        let cap = l.styled.text.len() as i32;
+        act.sel_a = act.sel_a.max(0).min(cap);
+        act.sel_b = act.sel_b.max(0).min(cap);
+        if act.sel_b <= act.sel_a {
+            act.on = false;
+        }
+    }
 
     if ed().whole_selected && ed().target == TARGET_NONE {
         let hrect = RectF::new(
@@ -1735,6 +2028,20 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                     &comp,
                 );
             } else {
+                if doc_selected_block {
+                    let line_count = l.text.lines.len().max(1) as f32;
+                    fill_round(
+                        gr,
+                        &RectF::new(
+                            x + l.text_x - SF(4.0),
+                            top_y + l.top_pad - SF(2.0),
+                            l.text_w + SF(8.0),
+                            line_count * l.line_h + SF(4.0),
+                        ),
+                        SF(4.0),
+                        col::SELECTION,
+                    );
+                }
                 let raw = &l.styled.text;
                 let mut lines: Vec<Vec<u16>> = Vec::new();
                 let mut pos = 0usize;
@@ -1782,7 +2089,7 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
             }
         }
         BlockType::Divider => {
-            if is_selected {
+            if is_selected || doc_selected_block {
                 fill_round(
                     gr,
                     &RectF::new(x - SF(6.0), top_y + SF(5.0), content_w + SF(12.0), SF(17.0)),
@@ -1801,11 +2108,17 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                 if is_selected {
                     stroke_round(gr, &ir, SF(4.0), col::GOLD, SF(1.8));
                 }
+                if doc_selected_block {
+                    stroke_round(gr, &ir, SF(4.0), col::SELECTION, SF(2.5));
+                }
             } else {
                 let box_ = RectF::new(x, top_y, content_w, l.image_h);
                 fill_round(gr, &box_, SF(10.0), col::IMAGE_BG);
                 if is_selected {
                     stroke_round(gr, &box_, SF(10.0), col::GOLD, SF(1.8));
+                }
+                if doc_selected_block {
+                    stroke_round(gr, &box_, SF(10.0), col::SELECTION, SF(2.5));
                 }
                 draw_text(
                     gr,
@@ -1818,7 +2131,7 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                     true,
                 );
             }
-            let cap = make_active(is_active_block);
+            let cap = act;
             let ccomp: Vec<u16> = if is_active_block {
                 ed().comp_text.clone()
             } else {
@@ -1921,6 +2234,15 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                     },
                     SF(1.0),
                 );
+                if doc_selected_block {
+                    stroke_round(
+                        gr,
+                        &RectF::new(x, table_y, l.table_w, l.table_total_h),
+                        SF(8.0),
+                        col::SELECTION,
+                        SF(2.2),
+                    );
+                }
                 let rows = l.row_y.len() as i32;
                 let comp_all = ed().comp_text.clone();
                 for r in 0..rows {
@@ -1945,7 +2267,7 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                                 l.row_h[r as usize] - 2.0,
                             );
                         }
-                        let ca = make_active(active_cell);
+                        let ca = make_active(active_cell && ed().doc_sel.is_none());
                         let fk = if r == 0 { FK::BodyBold } else { FK::Body };
                         let cc: &[u16] = if active_cell { &comp_all } else { &[] };
                         draw_styled_text(
@@ -2093,7 +2415,21 @@ fn paint_editor(hwnd: HWND, hdc: HDC) {
     let mut y = top_clip - ed().scroll_y as f32;
     // Title
     {
-        let act = make_active(ed().target == TARGET_TITLE);
+        let mut act = make_active(ed().target == TARGET_TITLE && ed().doc_sel.is_none());
+        if ed().doc_sel.is_some() {
+            if let Some((sa, sb)) = doc_sel_range_in_block(-1) {
+                let cap = ed().title_styled.text.len() as i32;
+                let sa = sa.max(0).min(cap);
+                let sb = sb.max(0).min(cap);
+                if sb > sa {
+                    act.on = true;
+                    act.sel_a = sa;
+                    act.sel_b = sb;
+                    act.caret_pos = 0;
+                    act.show_caret = false;
+                }
+            }
+        }
         let title_y = y + ed().title_pad_top;
         let title_empty = ed().doc.title.is_empty();
         let target_title = ed().target == TARGET_TITLE;
@@ -2483,6 +2819,7 @@ fn focus_title_impl(select_all: bool) {
         e.target = TARGET_TITLE;
         e.selected_block = false;
         e.whole_selected = false;
+        e.doc_sel = None;
         e.cell_row = -1;
         e.cell_col = 0;
     }
@@ -2516,6 +2853,7 @@ fn focus_block_impl(idx: usize, pos: i32) {
         e.cur = idx;
         e.selected_block = false;
         e.whole_selected = false;
+        e.doc_sel = None;
         e.cell_row = -1;
         e.cell_col = 0;
     }
@@ -2544,6 +2882,7 @@ fn focus_cell_impl(idx: usize, row: i32, col: i32, pos: i32) {
         e.cur = idx;
         e.selected_block = false;
         e.whole_selected = false;
+        e.doc_sel = None;
         e.cell_row = row;
         e.cell_col = col;
     }
@@ -3029,6 +3368,7 @@ fn note_plain_text() -> String {
 fn select_whole_note() {
     sync_buf_to_doc();
     let e = ed();
+    e.doc_sel = None;
     e.whole_selected = true;
     e.selected_block = false;
     e.target = TARGET_NONE;
@@ -3042,7 +3382,7 @@ fn select_all_current_or_note() {
     if ed().whole_selected {
         return;
     }
-    if ed().target == TARGET_NONE {
+    if ed().doc_sel.is_some() || ed().target == TARGET_NONE {
         select_whole_note();
         return;
     }
@@ -3112,6 +3452,9 @@ fn insert_plain_into_buffer(text: &[u16]) {
 fn insert_text_input(raw: &[u16]) {
     if raw.is_empty() {
         return;
+    }
+    if ed().doc_sel.is_some() {
+        collapse_doc_sel_to_focus();
     }
     ed().whole_selected = false;
     if ed().target == TARGET_NONE {
@@ -4784,6 +5127,10 @@ fn selected_plain_text() -> Vec<u16> {
     if ed().whole_selected {
         return to_utf16(&note_plain_text());
     }
+    if ed().doc_sel.is_some() {
+        sync_buf_to_doc();
+        return doc_selected_text();
+    }
     if ed().target == TARGET_NONE {
         return Vec::new();
     }
@@ -4804,7 +5151,7 @@ fn do_copy() {
 }
 
 fn do_cut() {
-    if ed().whole_selected {
+    if ed().whole_selected || ed().doc_sel.is_some() {
         return;
     }
     let s = selected_plain_text();
@@ -4914,7 +5261,14 @@ fn focus_hit_text(h: &EditorHit, _sg: &Graphics) {
 }
 
 fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
+    let shift = key_down(VK_SHIFT);
+    let shift_anchor = if shift {
+        current_selection_anchor_doc()
+    } else {
+        None
+    };
     ed().whole_selected = false;
+    ed().doc_sel = None;
     unsafe {
         SetFocus(hwnd);
     }
@@ -4993,8 +5347,70 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
                 return;
             }
         }
+        if let Some(anchor_pt) = shift_anchor {
+            let same_title =
+                anchor_pt.block == -1 && h.kind == 1 && ed().target == TARGET_TITLE;
+            let same_block = anchor_pt.block >= 0
+                && h.kind == 2
+                && ed().target == TARGET_BLOCK
+                && ed().cur == anchor_pt.block as usize;
+            let same_cell = anchor_pt.block >= 0
+                && h.kind == 3
+                && ed().target == TARGET_CELL
+                && ed().cur == anchor_pt.block as usize
+                && ed().cell_row == h.row
+                && ed().cell_col == h.col;
+            if same_title || same_block || same_cell {
+                let n = ed().buf.text.len() as i32;
+                ed().caret = h.pos.max(0).min(n);
+                ed().drag_origin = anchor_pt;
+                ed().drag_selecting = true;
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                position_ime();
+                invalidate_editor();
+                return;
+            }
+            if let Some(click_pt) = doc_point_for_hit(&h, Some(anchor_pt)) {
+                let mut origin_pt = anchor_pt;
+                if ed().target == TARGET_CELL && anchor_pt.block >= 0 {
+                    let blen = block_plain_u16(anchor_pt.block).len() as i32;
+                    if click_pt.block < anchor_pt.block {
+                        origin_pt.pos = blen;
+                    }
+                }
+                ed().doc_sel = Some(DocRange {
+                    anchor: origin_pt,
+                    focus: click_pt,
+                });
+                ed().drag_origin = origin_pt;
+                ed().drag_selecting = true;
+                ed().comp_text.clear();
+                unsafe {
+                    SetCapture(hwnd);
+                }
+                invalidate_editor();
+                return;
+            }
+        }
         focus_hit_text(&h, sg);
         ed().drag_selecting = true;
+        ed().drag_origin = match ed().target {
+            TARGET_TITLE => DocPoint {
+                block: -1,
+                pos: ed().anchor,
+            },
+            TARGET_BLOCK => DocPoint {
+                block: ed().cur as i32,
+                pos: ed().anchor,
+            },
+            TARGET_CELL => DocPoint {
+                block: ed().cur as i32,
+                pos: 0,
+            },
+            _ => DocPoint::default(),
+        };
         unsafe {
             SetCapture(hwnd);
         }
@@ -5041,6 +5457,7 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
 
 fn editor_on_lbutton_dblclk(hwnd: HWND, px: i32, py: i32) {
     ed().whole_selected = false;
+    ed().doc_sel = None;
     unsafe {
         SetFocus(hwnd);
     }
@@ -5106,14 +5523,30 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
         return;
     }
     if ed().drag_selecting {
+        let win_h_now = ed().win_h;
+        let top_clip_now = content_top();
+        let ms = max_scroll();
+        let mut scrolled = false;
+        if (py as f32) < top_clip_now + SF(24.0) && ed().scroll_y > 0 {
+            ed().scroll_y = (ed().scroll_y - 36).max(0);
+            scrolled = true;
+        } else if py > win_h_now - 24 && ed().scroll_y < ms {
+            ed().scroll_y = (ed().scroll_y + 36).min(ms);
+            scrolled = true;
+        }
+        if scrolled {
+            invalidate_editor();
+        }
         let h = hit_test(px, py);
         let target = ed().target;
         if target == TARGET_TITLE && h.kind == 1 {
+            ed().doc_sel = None;
             let n = ed().buf.text.len() as i32;
             ed().caret = h.pos.max(0).min(n);
             position_ime();
             invalidate_editor();
         } else if target == TARGET_BLOCK && h.kind == 2 && h.block == ed().cur {
+            ed().doc_sel = None;
             let n = ed().buf.text.len() as i32;
             ed().caret = h.pos.max(0).min(n);
             position_ime();
@@ -5124,10 +5557,38 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
             && h.row == ed().cell_row
             && h.col == ed().cell_col
         {
+            ed().doc_sel = None;
             let n = ed().buf.text.len() as i32;
             ed().caret = h.pos.max(0).min(n);
             position_ime();
             invalidate_editor();
+        } else {
+            let origin = ed().drag_origin;
+            let fp_opt = if (py as f32) < top_clip_now && h.kind == 0 {
+                Some(DocPoint {
+                    block: -1,
+                    pos: 0,
+                })
+            } else {
+                doc_point_for_hit(&h, Some(origin))
+            };
+            if let Some(fp) = fp_opt {
+                let mut origin_pt = origin;
+                if target == TARGET_CELL && origin.block >= 0 {
+                    let blen = block_plain_u16(origin.block).len() as i32;
+                    origin_pt.pos = if fp.block < origin.block { blen } else { 0 };
+                }
+                if fp.block == origin_pt.block && fp.pos == origin_pt.pos {
+                    ed().doc_sel = None;
+                } else {
+                    ed().doc_sel = Some(DocRange {
+                        anchor: origin_pt,
+                        focus: fp,
+                    });
+                }
+                ed().comp_text.clear();
+                invalidate_editor();
+            }
         }
         return;
     }
@@ -5165,13 +5626,28 @@ fn editor_on_mousewheel(delta: i32) {
     invalidate_editor();
 }
 
+fn is_modifier_key(vk: usize) -> bool {
+    vk == VK_SHIFT as usize
+        || vk == VK_CONTROL as usize
+        || vk == VK_MENU as usize
+        || matches!(vk, 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
 fn handle_keydown(vk: usize) {
     let ctrl = key_down(VK_CONTROL);
     let shift = key_down(VK_SHIFT);
     let alt = key_down(VK_MENU);
-    let keeps_whole = ctrl && !alt && (vk == b'C' as usize || vk == b'A' as usize);
+    // Keep an active selection alive while the user is only pressing a
+    // modifier (Ctrl/Shift/Alt) or the copy/select-all shortcut. Otherwise
+    // the Ctrl keydown itself would collapse a multi-block selection before
+    // the following C/A key arrives.
+    let keeps_whole = is_modifier_key(vk)
+        || (ctrl && !alt && (vk == b'C' as usize || vk == b'A' as usize));
     if ed().whole_selected && !keeps_whole {
         ed().whole_selected = false;
+    }
+    if ed().doc_sel.is_some() && !keeps_whole {
+        collapse_doc_sel_to_focus();
     }
     ed().caret_visible = true;
     if ctrl && !alt {
@@ -5343,6 +5819,7 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
     }
     let menu = unsafe { CreatePopupMenu() };
     let has_sel = !selected_plain_text().is_empty();
+    let can_cut = has_sel && !ed().whole_selected && ed().doc_sel.is_none();
     let inline_ok = inline_target_ok();
     let can_del = ed().cur < ed().doc.blocks.len()
         && (ed().target == TARGET_CELL
@@ -5350,7 +5827,8 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
             || editable_type(ed().doc.blocks[ed().cur].block_type));
     unsafe {
         let sel_flags = if has_sel { 0 } else { MF_GRAYED };
-        append_menu_str(menu, MF_STRING | sel_flags, 1001, "Cut");
+        let cut_flags = if can_cut { 0 } else { MF_GRAYED };
+        append_menu_str(menu, MF_STRING | cut_flags, 1001, "Cut");
         append_menu_str(menu, MF_STRING | sel_flags, 1002, "Copy");
         append_menu_str(menu, MF_STRING, 1003, "Paste");
         append_menu_str(menu, MF_STRING, 1004, "Select All");
@@ -5594,6 +6072,8 @@ pub fn block_editor_open(body: &str, focus_title: bool, select_all_title: bool) 
         e.target = TARGET_NONE;
         e.selected_block = false;
         e.whole_selected = false;
+        e.doc_sel = None;
+        e.drag_origin = DocPoint::default();
         e.cur = 0;
         e.cell_row = -1;
         e.cell_col = 0;

@@ -190,6 +190,18 @@ fn test_block_document_roundtrip_and_editing() {
 
 #[test]
 fn test_realtime_tcp_sync_between_two_engines() {
+    fn wait_until(timeout_ms: u64, cond: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if cond() {
+                return true;
+            }
+            if start.elapsed().as_millis() as u64 >= timeout_ms {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     let dir_a = std::env::temp_dir().join("coninote_test_a");
     let dir_b = std::env::temp_dir().join("coninote_test_b");
     let _ = std::fs::remove_dir_all(&dir_a);
@@ -205,7 +217,7 @@ fn test_realtime_tcp_sync_between_two_engines() {
     std::thread::sleep(Duration::from_millis(300));
 
     let created = win_app.create_note("Work", "Shared Live Note", "# Shared Live Note\n\nStart");
-    std::thread::sleep(Duration::from_millis(300));
+    assert!(wait_until(3000, || android_app.store().get_note(&created.id).is_some()));
 
     let on_android = android_app.store().get_note(&created.id);
     assert!(on_android.is_some());
@@ -218,7 +230,11 @@ fn test_realtime_tcp_sync_between_two_engines() {
         -1,
         -1
     ));
-    std::thread::sleep(Duration::from_millis(300));
+    assert!(wait_until(3000, || android_app
+        .store()
+        .get_note(&created.id)
+        .map(|n| n.body.contains("Windows live edit"))
+        .unwrap_or(false)));
     let on_android = android_app.store().get_note(&created.id).unwrap();
     assert!(on_android.body.contains("Windows live edit"));
 

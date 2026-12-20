@@ -19,6 +19,9 @@ import android.os.Handler
 import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.Selection
+import android.text.Spannable
+import android.text.SpannableString
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
@@ -1570,39 +1573,83 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         copyPlainText("coninote", text)
     }
 
-    private fun showEditorSelectAllDialog() {
+    private fun showEditorSelectDialog() {
         val controller = editorController ?: return
-        val text = controller.notePlainText()
-        val edit = EditText(this).apply {
-            setText(text)
+        val noteText = controller.notePlainText()
+        if (noteText.isEmpty()) {
+            toast("Nothing to copy")
+            return
+        }
+        val spannable = SpannableString(noteText)
+        val bodyText = TextView(this).apply {
+            setText(spannable, TextView.BufferType.SPANNABLE)
             setTextIsSelectable(true)
-            inputType = InputType.TYPE_NULL
             textSize = 15f
             setTextColor(cText)
+            setLineSpacing(0f, 1.2f)
             setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(cWhite, 10f)
+        }
+        val scroll = ScrollView(this).apply {
             background = roundedBg(cBg, 10f)
-            setSingleLine(false)
-            minLines = 3
-            maxLines = 12
+            addView(
+                bodyText,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
         }
-        val wrap = ScrollView(this).apply {
-            setPadding(dp(20), dp(8), dp(20), 0)
-            addView(edit)
+        val maxH = dp(360).coerceAtMost((resources.displayMetrics.heightPixels * 0.55f).toInt())
+        val hint = TextView(this).apply {
+            text = "Drag the selection handles to choose any text across paragraphs, then tap Copy Selection."
+            textSize = 13f
+            setTextColor(cSecondary)
+            setPadding(dp(4), 0, dp(4), dp(8))
         }
-        AlertDialog.Builder(this)
-            .setTitle("Select All")
-            .setView(wrap)
-            .setPositiveButton("Copy") { _, _ ->
-                val s = edit.text?.toString() ?: ""
-                if (s.isNotEmpty()) copyPlainText("coninote", s)
-            }
-            .setNeutralButton("Select All") { _, _ -> edit.selectAll() }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(4), dp(20), 0)
+            addView(hint)
+            addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, maxH))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Select & Copy")
+            .setView(container)
+            .setPositiveButton("Copy Selection", null)
+            .setNeutralButton("Select All", null)
             .setNegativeButton("Close", null)
-            .show()
-        edit.requestFocus()
-        edit.post {
-            try { edit.selectAll() } catch (_: Throwable) {}
+            .create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val raw = bodyText.text ?: return@setOnClickListener
+                val a = bodyText.selectionStart
+                val b = bodyText.selectionEnd
+                if (a < 0 || b < 0 || a == b) {
+                    toast("Drag the selection handles to select text first")
+                    return@setOnClickListener
+                }
+                val from = minOf(a, b).coerceIn(0, raw.length)
+                val to = maxOf(a, b).coerceIn(from, raw.length)
+                val selected = raw.subSequence(from, to).toString()
+                if (selected.isEmpty()) {
+                    toast("Select some text first")
+                } else {
+                    copyPlainText("coninote", selected)
+                    dialog.dismiss()
+                }
+            }
+            val selectAllText = {
+                try {
+                    val sp = bodyText.text as? Spannable
+                    if (sp != null) Selection.selectAll(sp)
+                } catch (_: Throwable) {
+                }
+            }
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { selectAllText() }
+            bodyText.post { selectAllText() }
         }
+        dialog.show()
     }
 
     private fun showNoteActionSheet(item: NoteItem) {
@@ -1652,7 +1699,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             actions.add("Move to Folder" to { moveNoteFlow(note) })
         }
         actions.add("Copy Note" to { copyActiveNoteText() })
-        actions.add("Select All" to { showEditorSelectAllDialog() })
+        actions.add("Select & Copy\u2026" to { showEditorSelectDialog() })
         if (!note.locked || unlockedNotes.contains(note.id)) {
             actions.add("Share" to { shareNote(note) })
         }

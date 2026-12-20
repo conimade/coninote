@@ -15,7 +15,8 @@ A cross-platform **Apple Notes-inspired** note-taking app with a shared **native
   - Notion-style block editing backed by the shared Rust `BlockDocument` core
   - Title, headings, to-do checklists, bulleted/numbered lists, quotes, code blocks (with language selector), LaTeX math blocks, tables (`+ Row` / `+ Column` / `Delete`), dividers, and images with captions
   - Slash command menu (`/`) and Markdown shortcuts (`# `, `## `, `### `, `- `, `1. `, `- [ ] `, `> `, triple-backtick code fence, `$ `)
-  - Inline bold/italic/strikethrough/code/links, undo/redo, selection, clipboard (including select-all/copy of the entire note), keyboard block navigation, and IME composition
+  - Inline bold/italic/strikethrough/code/links, undo/redo, select-all/copy of the entire note, keyboard block navigation, and IME composition
+  - Free selection & copy: Windows supports multi-paragraph drag selection across blocks (Shift+click extends, Ctrl+C copies); Android's "Select & Copy…" screen lets you drag native selection handles across paragraphs and tap Copy Selection
   - Windows: click anywhere in the preview (or double-click a note in the list) to switch directly into block editing
 - **Markdown & Offline LaTeX Math**
   - Headings, bold, italic, strikethrough, code blocks, blockquotes, lists, checklists, links, images

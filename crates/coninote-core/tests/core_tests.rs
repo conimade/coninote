@@ -287,3 +287,109 @@ fn test_utf8_multibyte_parsing_and_edits_no_panic() {
     );
     assert_eq!(apply_edit_op("# 标题\n你好世界", &op4), "# 标题\n你好 Rust 世界");
 }
+#[test]
+fn test_chinese_tags_and_punctuation() {
+    let body = "测试中文tag #测试中文tag #中文，后面。 #tag！ #标签 #另一个 【#括号】 (#圆括号)";
+    let tags = extract_tags(body);
+    assert_eq!(
+        tags,
+        vec![
+            "测试中文tag".to_string(),
+            "中文".to_string(),
+            "tag".to_string(),
+            "标签".to_string(),
+            "另一个".to_string(),
+            "括号".to_string(),
+            "圆括号".to_string()
+        ],
+        "tags: {:?}",
+        tags
+    );
+    let runs = BlockDocument::parse_inline("#中文，后面 #测试中文tag");
+    let tag_runs: Vec<&str> = runs
+        .iter()
+        .filter(|r| r.tag)
+        .map(|r| r.text.as_str())
+        .collect();
+    assert_eq!(tag_runs, vec!["#中文", "#测试中文tag"]);
+    let html = render_markdown_to_html("#中文，后面 #测试中文tag", "T", &RenderOptions::default());
+    assert!(html.contains("<span class=\"tag-pill\">#中文</span>"));
+    assert!(html.contains("<span class=\"tag-pill\">#测试中文tag</span>"));
+    // Round-trip through markdown keeps the trailing punctuation outside the tag.
+    let doc = BlockDocument::from_markdown("段落 #中文，后面 #测试中文tag");
+    let md = doc.to_markdown();
+    let runs2 = BlockDocument::parse_inline(md.trim());
+    assert!(runs2.iter().any(|r| r.tag && r.text == "#中文"));
+    assert!(runs2.iter().any(|r| !r.tag && r.text.contains("，")));
+}
+
+#[test]
+fn test_pretty_latex() {
+    assert_eq!(pretty_latex("z_{n+1} = z_n^2 + c"), "zₙ₊₁ = zₙ² + c");
+    assert_eq!(
+        pretty_latex("D = \\frac{\\log N}{\\log (1/r)}"),
+        "D = (log N)/(log (1/r))"
+    );
+    let p = pretty_latex("\\left( \\frac{\\sqrt{x+1}}{\\log N} \\right)");
+    assert!(!p.contains("≤ft"), "left corrupted: {}", p);
+    assert!(p.contains("√(x+1)"), "sqrt: {}", p);
+    assert!(p.contains("(√(x+1))/(log N)"), "frac: {}", p);
+    let f = pretty_latex("f(x) = \\int_{-\\infty}^{\\infty} e^{-x^2} dx = \\sqrt{\\pi}");
+    assert!(!f.contains('\\'), "backslash left: {}", f);
+    assert!(f.contains("∫"), "int: {}", f);
+    assert!(f.contains("√(π)"), "sqrt pi: {}", f);
+    assert!(f.contains("e^("), "nested sup: {}", f);
+    assert_eq!(pretty_latex("\\frac{\\frac{a}{b}}{c}"), "((a)/(b))/(c)");
+    assert_eq!(pretty_latex("\\sqrt[3]{x}"), "³√(x)");
+    assert_eq!(pretty_latex("\\vec{v} \\cdot \\hat{x}"), "v⃗ · x̂");
+    assert_eq!(pretty_latex("\\text{速度} = \\frac{d}{t}"), "速度 = (d)/(t)");
+    assert_eq!(pretty_latex("x^2 + y^{n+1}"), "x² + yⁿ⁺¹");
+    assert_eq!(pretty_latex("\\left\\{ a \\right\\}"), "{ a }");
+}
+
+#[test]
+fn test_lan_sync_transfers_attachments() {
+    let dir_a = std::env::temp_dir().join("coninote_att_test_a");
+    let dir_b = std::env::temp_dir().join("coninote_att_test_b");
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let app_a = AppEngine::new(&dir_a.to_string_lossy(), 0);
+    let app_b = AppEngine::new(&dir_b.to_string_lossy(), 0);
+    assert!(app_a.start());
+    assert!(app_b.start());
+    let port_b = app_b.lan().listen_port();
+    assert!(app_a.connect_peer("127.0.0.1", port_b));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let bytes: Vec<u8> = (0u8..=255u8).cycle().take(4096).collect();
+    assert!(app_a.store().write_attachment_bytes("photo_test.png", &bytes));
+    let n = app_a.create_note("Notes", "With Image", "# With Image\n\n![pic](attachments/photo_test.png)");
+    app_a.lan().broadcast_note_snapshot(&n);
+    let mut got = false;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if app_b.store().read_attachment_bytes("photo_test.png").as_deref() == Some(bytes.as_slice()) {
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "attachment did not sync over LAN");
+    // Also verify pulling a note (request_note path) carries the attachment.
+    assert!(app_b.store().write_attachment_bytes("order.bin", b"abc"));
+    let n2 = app_b.create_note("Notes", "From B", "# From B\n\n![p](attachments/order.bin)");
+    let _ = n2;
+    app_b.lan().broadcast_note_snapshot(&app_b.store().get_note(&n2.id).unwrap());
+    let mut got2 = false;
+    for _ in 0..30 {
+        std::thread::sleep(Duration::from_millis(100));
+        if app_a.store().read_attachment_bytes("order.bin").as_deref() == Some(b"abc".as_slice()) {
+            got2 = true;
+            break;
+        }
+    }
+    assert!(got2, "attachment from second device did not sync");
+    app_a.stop();
+    app_b.stop();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}

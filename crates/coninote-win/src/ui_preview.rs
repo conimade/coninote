@@ -37,96 +37,6 @@ struct Run {
     flags: i32,
 }
 
-const LATEX_REP: &[(&str, &str)] = &[
-    ("\\alpha", "\u{03B1}"), ("\\beta", "\u{03B2}"), ("\\gamma", "\u{03B3}"), ("\\delta", "\u{03B4}"), ("\\epsilon", "\u{03B5}"),
-    ("\\theta", "\u{03B8}"), ("\\lambda", "\u{03BB}"), ("\\mu", "\u{03BC}"), ("\\pi", "\u{03C0}"), ("\\sigma", "\u{03C3}"),
-    ("\\phi", "\u{03C6}"), ("\\omega", "\u{03C9}"), ("\\Delta", "\u{0394}"), ("\\Sigma", "\u{03A3}"), ("\\Omega", "\u{03A9}"),
-    ("\\infty", "\u{221E}"), ("\\partial", "\u{2202}"), ("\\nabla", "\u{2207}"), ("\\sum", "\u{2211}"), ("\\prod", "\u{220F}"),
-    ("\\int", "\u{222B}"), ("\\sqrt", "\u{221A}"), ("\\cdot", "\u{00B7}"), ("\\times", "\u{00D7}"), ("\\pm", "\u{00B1}"),
-    ("\\leq", "\u{2264}"), ("\\le", "\u{2264}"), ("\\geq", "\u{2265}"), ("\\ge", "\u{2265}"), ("\\neq", "\u{2260}"),
-    ("\\approx", "\u{2248}"), ("\\rightarrow", "\u{2192}"), ("\\to", "\u{2192}"), ("\\Rightarrow", "\u{21D2}"),
-    ("\\left", ""), ("\\right", ""), ("\\in", "\u{2208}"), ("\\forall", "\u{2200}"), ("\\exists", "\u{2203}"),
-];
-
-fn sub_map(c: char) -> Option<char> {
-    Some(match c {
-        '0' => '\u{2080}', '1' => '\u{2081}', '2' => '\u{2082}',
-        '3' => '\u{2083}', '4' => '\u{2084}', '5' => '\u{2085}',
-        '6' => '\u{2086}', '7' => '\u{2087}', '8' => '\u{2088}',
-        '9' => '\u{2089}', '+' => '\u{208A}', '-' => '\u{208B}',
-        '=' => '\u{208C}', '(' => '\u{208D}', ')' => '\u{208E}',
-        'a' => '\u{2090}', 'e' => '\u{2091}', 'h' => '\u{2095}',
-        'i' => '\u{1D62}', 'j' => '\u{2C7C}', 'k' => '\u{2096}',
-        'l' => '\u{2097}', 'm' => '\u{2098}', 'n' => '\u{2099}',
-        'o' => '\u{2092}', 'p' => '\u{209A}', 'r' => '\u{1D63}',
-        's' => '\u{209B}', 't' => '\u{209C}', 'u' => '\u{1D64}',
-        'v' => '\u{1D65}', 'x' => '\u{2093}',
-        _ => return None,
-    })
-}
-
-fn sup_map(c: char) -> Option<char> {
-    Some(match c {
-        '0' => '\u{2070}', '1' => '\u{00B9}', '2' => '\u{00B2}',
-        '3' => '\u{00B3}', '4' => '\u{2074}', '5' => '\u{2075}',
-        '6' => '\u{2076}', '7' => '\u{2077}', '8' => '\u{2078}',
-        '9' => '\u{2079}', '+' => '\u{207A}', '-' => '\u{207B}',
-        '=' => '\u{207C}', '(' => '\u{207D}', ')' => '\u{207E}',
-        'n' => '\u{207F}', 'i' => '\u{2071}',
-        _ => return None,
-    })
-}
-
-fn simplify_latex(latex: &str) -> String {
-    let mut s = latex.to_string();
-    for &(from, to) in LATEX_REP {
-        let mut pos = 0usize;
-        while let Some(rel) = s[pos..].find(from) {
-            let at = pos + rel;
-            s.replace_range(at..at + from.len(), to);
-            pos = at + to.len();
-        }
-    }
-    let mut fp = 0usize;
-    while let Some(rel) = s[fp..].find("\\frac{") {
-        let fp_here = fp + rel;
-        let a_start = fp_here + 6;
-        let a_end = match s[a_start..].find('}') {
-            Some(r) => a_start + r,
-            None => break,
-        };
-        if a_end + 1 >= s.len() || s.as_bytes()[a_end + 1] != b'{' {
-            break;
-        }
-        let b_start = a_end + 2;
-        let b_end = match s[b_start..].find('}') {
-            Some(r) => b_start + r,
-            None => break,
-        };
-        let rep = format!("({}) / ({})", &s[a_start..a_end], &s[b_start..b_end]);
-        s.replace_range(fp_here..b_end + 1, &rep);
-        fp = fp_here + rep.len();
-    }
-    let cleaned: String = s.chars().filter(|&c| c != '{' && c != '}').collect();
-    let chars: Vec<char> = cleaned.chars().collect();
-    let mut out = String::with_capacity(cleaned.len());
-    let mut i = 0usize;
-    while i < chars.len() {
-        let c = chars[i];
-        if (c == '_' || c == '^') && i + 1 < chars.len() {
-            let mapped = if c == '_' { sub_map(chars[i + 1]) } else { sup_map(chars[i + 1]) };
-            if let Some(m) = mapped {
-                out.push(m);
-                i += 2;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
-}
-
 fn flush_run(runs: &mut Vec<Run>, cur: &mut String, flags: i32) {
     if !cur.is_empty() {
         runs.push(Run { text: std::mem::take(cur), flags });
@@ -134,11 +44,7 @@ fn flush_run(runs: &mut Vec<Run>, cur: &mut String, flags: i32) {
 }
 
 fn is_tag_start(s: &[char], i: usize) -> bool {
-    if i == 0 {
-        return true;
-    }
-    let p = s[i - 1];
-    p.is_whitespace() || p == '(' || p == '"' || p == '\''
+    coninote_core::is_tag_boundary(if i == 0 { None } else { Some(s[i - 1]) })
 }
 
 fn parse_inline(text8: &str) -> Vec<Run> {
@@ -199,7 +105,7 @@ fn parse_inline(text8: &str) -> Vec<Run> {
                 if e > i + 1 {
                     flush_run(&mut runs, &mut cur, flags);
                     let inner: String = s[i + 1..e].iter().collect();
-                    runs.push(Run { text: simplify_latex(&inner), flags: flags | RF_MATH });
+                    runs.push(Run { text: coninote_core::pretty_latex(&inner), flags: flags | RF_MATH });
                     i = e + 1;
                     continue;
                 }
@@ -254,7 +160,7 @@ fn parse_inline(text8: &str) -> Vec<Run> {
         }
         if c == '#' && is_tag_start(&s, i) {
             let mut e = i + 1;
-            while e < n && !s[e].is_whitespace() && s[e] != ')' && s[e] != ']' && s[e] != ',' && s[e] != '.' {
+            while e < n && coninote_core::is_tag_char(s[e]) {
                 e += 1;
             }
             if e > i + 1 {
@@ -652,7 +558,7 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
             let card = RectF::new(ph.cx as f32 - SF(6.0), y, (ph.content_w + S(12)) as f32, box_h);
             fill_round(&gr, &card, SF(10.0), col::CODE_BG);
             for k in 0..ml.len() {
-                let mw = simplify_latex(&ml[k]);
+                let mw = coninote_core::pretty_latex(&ml[k]);
                 let tr = RectF::new(card.X, y + SF(12.0) + lh * k as f32, card.Width, lh);
                 let mb = SolidBrush::new(col::TEXT);
                 let msf = StringFormat::new();

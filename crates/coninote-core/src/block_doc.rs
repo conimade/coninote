@@ -132,10 +132,6 @@ fn is_space_char(c: u8) -> bool {
     c.is_ascii_whitespace()
 }
 
-fn is_tag_char(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_' || c == b'-' || c == b'/' || c >= 0x80
-}
-
 fn escape_md_text(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -393,14 +389,17 @@ fn parse_inline_rec(s: &str, style: &InlineRun, out: &mut Vec<InlineRun>, depth:
             }
         }
         if c == b'#'
-            && (i == 0 || is_space_char(b[i - 1]))
+            && crate::note::is_tag_boundary(if i == 0 { None } else { s[..i].chars().next_back() })
             && i + 1 < n
-            && b[i + 1] != b'#'
-            && !is_space_char(b[i + 1])
         {
             let mut j = i + 1;
-            while j < n && is_tag_char(b[j]) {
-                j += 1;
+            let mut tag_chars = s[j..].chars();
+            while let Some(ch) = tag_chars.next() {
+                if crate::note::is_tag_char(ch) {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
             }
             if j > i + 1 {
                 let mut run = style.clone();

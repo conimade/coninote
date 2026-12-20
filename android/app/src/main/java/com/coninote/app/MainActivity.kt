@@ -1,6 +1,8 @@
 package com.coninote.app
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.DialogInterface
 import android.content.Intent
@@ -491,14 +493,14 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             if (name !in systemNames && name.isNotEmpty()) customFolders.add(name)
         }
 
-        // iCloud header
+        // coninote header
         val cloudHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(6))
         }
         cloudHeader.addView(iconView("ic_cloud", 15, cSecondary))
-        cloudHeader.addView(makeText("iCloud", 13f, cSecondary, medium = true).apply {
+        cloudHeader.addView(makeText("coninote", 13f, cSecondary, medium = true).apply {
             setPadding(dp(5), 0, 0, 0)
         })
         content.addView(cloudHeader)
@@ -1541,6 +1543,68 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         }
     }
 
+    private fun copyPlainText(label: String, text: String) {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm == null) {
+            toast("Clipboard unavailable")
+            return
+        }
+        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        toast("Copied to clipboard")
+    }
+
+    private fun copyNoteFromList(item: NoteItem) {
+        val body = NativeCore.getNoteBody(item.id)
+        val (title, rest) = splitNoteBody(body)
+        val text = if (rest.isBlank()) title else title + "\n\n" + rest
+        copyPlainText("coninote", text)
+    }
+
+    private fun copyActiveNoteText() {
+        val controller = editorController ?: return
+        val text = controller.notePlainText()
+        if (text.isEmpty()) {
+            toast("Nothing to copy")
+            return
+        }
+        copyPlainText("coninote", text)
+    }
+
+    private fun showEditorSelectAllDialog() {
+        val controller = editorController ?: return
+        val text = controller.notePlainText()
+        val edit = EditText(this).apply {
+            setText(text)
+            setTextIsSelectable(true)
+            inputType = InputType.TYPE_NULL
+            textSize = 15f
+            setTextColor(cText)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = roundedBg(cBg, 10f)
+            setSingleLine(false)
+            minLines = 3
+            maxLines = 12
+        }
+        val wrap = ScrollView(this).apply {
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(edit)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Select All")
+            .setView(wrap)
+            .setPositiveButton("Copy") { _, _ ->
+                val s = edit.text?.toString() ?: ""
+                if (s.isNotEmpty()) copyPlainText("coninote", s)
+            }
+            .setNeutralButton("Select All") { _, _ -> edit.selectAll() }
+            .setNegativeButton("Close", null)
+            .show()
+        edit.requestFocus()
+        edit.post {
+            try { edit.selectAll() } catch (_: Throwable) {}
+        }
+    }
+
     private fun showNoteActionSheet(item: NoteItem) {
         val actions = mutableListOf<Pair<String, () -> Unit>>()
         var destructive = -1
@@ -1549,6 +1613,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             destructive = actions.size
             actions.add("Delete Permanently" to { confirmPermanentDelete(item) })
             if (!item.locked || unlockedNotes.contains(item.id)) {
+                actions.add("Copy Note" to { copyNoteFromList(item) })
                 actions.add("Share" to { shareNote(item) })
             }
         } else {
@@ -1560,6 +1625,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             }
             actions.add("Move to Folder" to { moveNoteFlow(item) })
             if (!item.locked || unlockedNotes.contains(item.id)) {
+                actions.add("Copy Note" to { copyNoteFromList(item) })
                 actions.add("Share" to { shareNote(item) })
             }
             destructive = actions.size
@@ -1585,6 +1651,8 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             actions.add((if (note.pinned) "Unpin Note" else "Pin Note") to { togglePin(note) })
             actions.add("Move to Folder" to { moveNoteFlow(note) })
         }
+        actions.add("Copy Note" to { copyActiveNoteText() })
+        actions.add("Select All" to { showEditorSelectAllDialog() })
         if (!note.locked || unlockedNotes.contains(note.id)) {
             actions.add("Share" to { shareNote(note) })
         }

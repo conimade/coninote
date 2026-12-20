@@ -1,7 +1,9 @@
 package com.coninote.app
 
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.view.KeyEvent
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -13,6 +15,7 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
 import android.text.style.CharacterStyle
+import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.UpdateAppearance
@@ -62,10 +65,39 @@ internal class TagSpan : CharacterStyle(), UpdateAppearance {
     }
 }
 
-internal class MathSpan(val latex: String) : CharacterStyle(), UpdateAppearance {
-    override fun updateDrawState(tp: TextPaint) {
+internal class MathSpan(val latex: String) : ReplacementSpan() {
+    private var prettyCache: String? = null
+
+    private fun pretty(): String {
+        val cached = prettyCache
+        if (cached != null) return cached
+        val p = NativeCore.prettyLatex(latex)
+        prettyCache = p
+        return p
+    }
+
+    private fun styledPaint(paint: Paint): TextPaint {
+        val tp = TextPaint(paint)
         tp.setColor(ecMath)
         tp.typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+        return tp
+    }
+
+    override fun getSize(paint: Paint, text: CharSequence?, start: Int, end: Int, fm: Paint.FontMetricsInt?): Int {
+        val tp = styledPaint(paint)
+        if (fm != null) {
+            val m = tp.fontMetricsInt
+            fm.top = m.top
+            fm.ascent = m.ascent
+            fm.descent = m.descent
+            fm.bottom = m.bottom
+            fm.leading = m.leading
+        }
+        return tp.measureText(pretty()).toInt().coerceAtLeast(1)
+    }
+
+    override fun draw(canvas: Canvas, text: CharSequence?, start: Int, end: Int, x: Float, top: Int, y: Int, bottom: Int, paint: Paint) {
+        canvas.drawText(pretty(), x, y.toFloat(), styledPaint(paint))
     }
 }
 
@@ -202,51 +234,20 @@ internal object BlockMarkdown {
         else -> ""
     }
 
-    fun prettyMath(latex: String): String {
-        var s = latex
-        val reps = listOf(
-            "\\alpha" to "α", "\\beta" to "β", "\\gamma" to "γ", "\\delta" to "δ",
-            "\\epsilon" to "ε", "\\theta" to "θ", "\\lambda" to "λ", "\\mu" to "μ",
-            "\\pi" to "π", "\\sigma" to "σ", "\\phi" to "φ", "\\omega" to "ω",
-            "\\Delta" to "Δ", "\\Sigma" to "Σ", "\\Omega" to "Ω", "\\infty" to "∞",
-            "\\partial" to "∂", "\\nabla" to "∇", "\\sum" to "∑", "\\prod" to "∏",
-            "\\int" to "∫", "\\sqrt" to "√", "\\cdot" to "·", "\\times" to "×",
-            "\\pm" to "±", "\\leq" to "≤", "\\le" to "≤", "\\geq" to "≥",
-            "\\ge" to "≥", "\\neq" to "≠", "\\approx" to "≈", "\\rightarrow" to "→",
-            "\\to" to "→", "\\Rightarrow" to "⇒", "\\left" to "", "\\right" to "",
-            "\\in" to "∈", "\\forall" to "∀", "\\exists" to "∃"
-        )
-        for ((k, v) in reps) s = s.replace(k, v)
-        val fracRegex = Regex("\\\\frac\\{([^{}]*)\\}\\{([^{}]*)\\}")
-        s = fracRegex.replace(s) { "(${it.groupValues[1]}) / (${it.groupValues[2]})" }
-        s = s.replace("{", "").replace("}", "")
-        val subMap = mapOf(
-            '0' to '₀', '1' to '₁', '2' to '₂', '3' to '₃', '4' to '₄', '5' to '₅',
-            '6' to '₆', '7' to '₇', '8' to '₈', '9' to '₉', '+' to '₊', '-' to '₋',
-            '=' to '₌', '(' to '₍', ')' to '₎', 'a' to 'ₐ', 'e' to 'ₑ', 'h' to 'ₕ',
-            'i' to 'ᵢ', 'j' to 'ⱼ', 'k' to 'ₖ', 'l' to 'ₗ', 'm' to 'ₘ', 'n' to 'ₙ',
-            'o' to 'ₒ', 'p' to 'ₚ', 'r' to 'ᵣ', 's' to 'ₛ', 't' to 'ₜ', 'u' to 'ᵤ',
-            'v' to 'ᵥ', 'x' to 'ₓ'
-        )
-        val supMap = mapOf(
-            '0' to '⁰', '1' to '¹', '2' to '²', '3' to '³', '4' to '⁴', '5' to '⁵',
-            '6' to '⁶', '7' to '⁷', '8' to '⁸', '9' to '⁹', '+' to '⁺', '-' to '⁻',
-            '=' to '⁼', '(' to '⁽', ')' to '⁾', 'n' to 'ⁿ', 'i' to 'ⁱ'
-        )
+    fun prettyMath(latex: String): String = NativeCore.prettyLatex(latex)
+
+    fun plainInline(markdown: String): String {
+        if (markdown.isEmpty()) return ""
+        val arr = try { JSONArray(NativeCore.blockParseInlineJson(markdown)) } catch (_: Throwable) { return markdown }
         val out = StringBuilder()
-        var i = 0
-        while (i < s.length) {
-            val c = s[i]
-            if ((c == '_' || c == '^') && i + 1 < s.length) {
-                val m = (if (c == '_') subMap else supMap)[s[i + 1]]
-                if (m != null) {
-                    out.append(m)
-                    i += 2
-                    continue
-                }
+        for (i in 0 until arr.length()) {
+            val r = arr.optJSONObject(i) ?: continue
+            val text = r.optString("text", "")
+            when {
+                r.optBoolean("math") -> out.append(NativeCore.prettyLatex(text))
+                r.optBoolean("image") -> out.append(text.ifEmpty { r.optString("src", "") })
+                else -> out.append(text)
             }
-            out.append(c)
-            i++
         }
         return out.toString()
     }

@@ -60,6 +60,7 @@ object NativeCore {
     external fun blockDocumentUndo(): Boolean
     external fun blockDocumentRedo(): Boolean
     external fun blockParseInlineJson(markdown: String): String
+    external fun prettyLatex(latex: String): String
     external fun blockDetectShortcutJson(text: String): String
 
     // LAN / SSH sync

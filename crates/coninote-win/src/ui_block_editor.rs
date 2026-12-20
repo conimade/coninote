@@ -10,8 +10,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EndPaint, GetDC, InvalidateRect, ReleaseDC, ScreenToClient, SelectObject, HBITMAP, HDC,
-    HGDIOBJ, PAINTSTRUCT,
+    BitBlt, EndPaint, GetDC, InvalidateRect, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
+    HBITMAP, HDC, HGDIOBJ, PAINTSTRUCT,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -666,6 +666,7 @@ struct Editor {
     target: i32,
     cur: usize,
     selected_block: bool,
+    whole_selected: bool,
     cell_row: i32,
     cell_col: i32,
     anchor: i32,
@@ -705,6 +706,7 @@ impl Editor {
             target: TARGET_NONE,
             cur: 0,
             selected_block: false,
+            whole_selected: false,
             cell_row: -1,
             cell_col: 0,
             anchor: 0,
@@ -741,102 +743,6 @@ fn ed() -> &'static mut Editor {
         }
         (*p).as_mut().unwrap()
     }
-}
-
-const LATEX_REP: &[(&str, &str)] = &[
-    ("\\alpha", "\u{03B1}"), ("\\beta", "\u{03B2}"), ("\\gamma", "\u{03B3}"), ("\\delta", "\u{03B4}"), ("\\epsilon", "\u{03B5}"),
-    ("\\theta", "\u{03B8}"), ("\\lambda", "\u{03BB}"), ("\\mu", "\u{03BC}"), ("\\pi", "\u{03C0}"), ("\\sigma", "\u{03C3}"),
-    ("\\phi", "\u{03C6}"), ("\\omega", "\u{03C9}"), ("\\Delta", "\u{0394}"), ("\\Sigma", "\u{03A3}"), ("\\Omega", "\u{03A9}"),
-    ("\\infty", "\u{221E}"), ("\\partial", "\u{2202}"), ("\\nabla", "\u{2207}"), ("\\sum", "\u{2211}"), ("\\prod", "\u{220F}"),
-    ("\\int", "\u{222B}"), ("\\sqrt", "\u{221A}"), ("\\cdot", "\u{00B7}"), ("\\times", "\u{00D7}"), ("\\pm", "\u{00B1}"),
-    ("\\leq", "\u{2264}"), ("\\le", "\u{2264}"), ("\\geq", "\u{2265}"), ("\\ge", "\u{2265}"), ("\\neq", "\u{2260}"),
-    ("\\approx", "\u{2248}"), ("\\rightarrow", "\u{2192}"), ("\\to", "\u{2192}"), ("\\Rightarrow", "\u{21D2}"),
-    ("\\left", ""), ("\\right", ""), ("\\in", "\u{2208}"), ("\\forall", "\u{2200}"), ("\\exists", "\u{2203}"),
-];
-
-fn sub_map(c: u16) -> u16 {
-    match c as u8 as char {
-        '0' => 0x2080, '1' => 0x2081, '2' => 0x2082, '3' => 0x2083, '4' => 0x2084,
-        '5' => 0x2085, '6' => 0x2086, '7' => 0x2087, '8' => 0x2088, '9' => 0x2089,
-        '+' => 0x208A, '-' => 0x208B, '=' => 0x208C, '(' => 0x208D, ')' => 0x208E,
-        'a' => 0x2090, 'e' => 0x2091, 'h' => 0x2095, 'i' => 0x1D62, 'j' => 0x2C7C,
-        'k' => 0x2096, 'l' => 0x2097, 'm' => 0x2098, 'n' => 0x2099, 'o' => 0x2092,
-        'p' => 0x209A, 'r' => 0x1D63, 's' => 0x209B, 't' => 0x209C, 'u' => 0x1D64,
-        'v' => 0x1D65, 'x' => 0x2093,
-        _ => 0,
-    }
-}
-
-fn sup_map(c: u16) -> u16 {
-    match c as u8 as char {
-        '0' => 0x2070, '1' => 0x00B9, '2' => 0x00B2, '3' => 0x00B3, '4' => 0x2074,
-        '5' => 0x2075, '6' => 0x2076, '7' => 0x2077, '8' => 0x2078, '9' => 0x2079,
-        '+' => 0x207A, '-' => 0x207B, '=' => 0x207C, '(' => 0x207D, ')' => 0x207E,
-        'n' => 0x207F, 'i' => 0x2071,
-        _ => 0,
-    }
-}
-
-fn simplify_latex_wide(latex: &str) -> Vec<u16> {
-    let mut s = latex.to_string();
-    for kv in LATEX_REP {
-        let mut pos = 0usize;
-        while pos <= s.len() {
-            let rel = match s[pos..].find(kv.0) {
-                Some(r) => r,
-                None => break,
-            };
-            let idx = pos + rel;
-            s.replace_range(idx..idx + kv.0.len(), kv.1);
-            pos = idx + kv.1.len();
-        }
-    }
-    let mut fp = 0usize;
-    while fp <= s.len() {
-        let rel = match s[fp..].find("\\frac{") {
-            Some(r) => r,
-            None => break,
-        };
-        let fp_i = fp + rel;
-        let a_start = fp_i + 6;
-        let a_end = match s[a_start..].find('}') {
-            Some(r) => a_start + r,
-            None => break,
-        };
-        if a_end + 1 >= s.len() || s.as_bytes()[a_end + 1] != b'{' {
-            break;
-        }
-        let b_start = a_end + 2;
-        let b_end = match s[b_start..].find('}') {
-            Some(r) => b_start + r,
-            None => break,
-        };
-        let rep = format!("({}) / ({})", &s[a_start..a_end], &s[b_start..b_end]);
-        s.replace_range(fp_i..b_end + 1, &rep);
-        fp = fp_i + rep.len();
-    }
-    let cleaned: String = s.chars().filter(|&c| c != '{' && c != '}').collect();
-    let w = to_utf16(&cleaned);
-    let mut out: Vec<u16> = Vec::with_capacity(w.len());
-    let mut i = 0usize;
-    while i < w.len() {
-        let c = w[i];
-        if (c == b'_' as u16 || c == b'^' as u16) && i + 1 < w.len() {
-            let mapped = if c == b'_' as u16 {
-                sub_map(w[i + 1])
-            } else {
-                sup_map(w[i + 1])
-            };
-            if mapped != 0 {
-                out.push(mapped);
-                i += 2;
-                continue;
-            }
-        }
-        out.push(c);
-        i += 1;
-    }
-    out
 }
 
 fn is_text_block(t: BlockType) -> bool {
@@ -1663,8 +1569,8 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
     let x = ed().content_x;
     let content_w = ed().content_w;
     let is_active_block = ed().target == TARGET_BLOCK && ed().cur == idx;
-    let is_selected =
-        ed().selected_block && ed().cur == idx && ed().target == TARGET_NONE;
+    let is_selected = (ed().selected_block && ed().cur == idx || ed().whole_selected)
+        && ed().target == TARGET_NONE;
     let act = make_active(is_active_block);
     let comp: Vec<u16> = if is_active_block {
         ed().comp_text.clone()
@@ -1676,6 +1582,16 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
         &e.layouts[idx] as *const BlockLayout
     };
     let l: &BlockLayout = unsafe { &*lp };
+
+    if ed().whole_selected && ed().target == TARGET_NONE {
+        let hrect = RectF::new(
+            x - SF(6.0),
+            top_y + SF(1.0),
+            content_w + SF(12.0),
+            (l.height - SF(2.0)).max(SF(10.0)),
+        );
+        fill_round(gr, &hrect, SF(6.0), col::SIDEBAR_SEL);
+    }
 
     match b.block_type {
         BlockType::Paragraph
@@ -1840,7 +1756,7 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
                     let disp = if lines[li].is_empty() {
                         "E = mc^2".to_string()
                     } else {
-                        from_utf16(&simplify_latex_wide(&wide_to_utf8(&lines[li])))
+                        coninote_core::pretty_latex(&wide_to_utf8(&lines[li]))
                     };
                     let colr = if lines[li].is_empty() {
                         col::TEXT_DISABLED
@@ -2566,6 +2482,7 @@ fn focus_title_impl(select_all: bool) {
         let e = ed();
         e.target = TARGET_TITLE;
         e.selected_block = false;
+        e.whole_selected = false;
         e.cell_row = -1;
         e.cell_col = 0;
     }
@@ -2598,6 +2515,7 @@ fn focus_block_impl(idx: usize, pos: i32) {
         e.target = TARGET_BLOCK;
         e.cur = idx;
         e.selected_block = false;
+        e.whole_selected = false;
         e.cell_row = -1;
         e.cell_col = 0;
     }
@@ -2625,6 +2543,7 @@ fn focus_cell_impl(idx: usize, row: i32, col: i32, pos: i32) {
         e.target = TARGET_CELL;
         e.cur = idx;
         e.selected_block = false;
+        e.whole_selected = false;
         e.cell_row = row;
         e.cell_col = col;
     }
@@ -2669,6 +2588,7 @@ fn focus_end_of_doc() {
     }
     ed().target = TARGET_NONE;
     ed().selected_block = false;
+    ed().whole_selected = false;
     focus_block_impl(last, 1000000);
 }
 
@@ -2992,6 +2912,158 @@ fn select_all_buf() {
     ed().caret = n;
 }
 
+fn inline_plain_text(md: &str) -> String {
+    let mut out = String::new();
+    for r in BlockDocument::parse_inline(md) {
+        if r.image {
+            if !r.text.is_empty() {
+                out.push_str(&r.text);
+            }
+        } else if r.math {
+            out.push_str(&coninote_core::pretty_latex(&r.text));
+        } else {
+            out.push_str(&r.text);
+        }
+    }
+    out
+}
+
+fn note_plain_text() -> String {
+    sync_buf_to_doc();
+    let e = ed();
+    let mut lines: Vec<String> = Vec::new();
+    let mut num = 0i32;
+    for b in &e.doc.blocks {
+        if b.block_type != BlockType::Numbered {
+            num = 0;
+        }
+        let text = match b.block_type {
+            BlockType::Paragraph
+            | BlockType::Heading1
+            | BlockType::Heading2
+            | BlockType::Heading3
+            | BlockType::Bullet
+            | BlockType::Numbered
+            | BlockType::Todo
+            | BlockType::Quote => {
+                let mut t = inline_plain_text(&b.text);
+                match b.block_type {
+                    BlockType::Heading1 | BlockType::Heading2 | BlockType::Heading3 => {}
+                    BlockType::Bullet => t = format!("• {}", t),
+                    BlockType::Numbered => {
+                        num += 1;
+                        t = format!("{}. {}", num, t);
+                    }
+                    BlockType::Todo => {
+                        t = format!("{} {}", if b.checked { "☑" } else { "☐" }, t);
+                    }
+                    BlockType::Quote => t = format!("> {}", t),
+                    _ => {}
+                }
+                if b.indent > 0 {
+                    t = format!("{}{}", "  ".repeat(b.indent.min(8) as usize), t);
+                }
+                t
+            }
+            BlockType::Code => b.text.clone(),
+            BlockType::Math => b
+                .text
+                .split('\n')
+                .map(|l| coninote_core::pretty_latex(l))
+                .collect::<Vec<_>>()
+                .join("\r\n"),
+            BlockType::Image => {
+                if b.text.trim().is_empty() {
+                    format!("[image] {}", b.src)
+                } else {
+                    format!("[image] {}", b.text)
+                }
+            }
+            BlockType::Divider => "---".to_string(),
+            BlockType::Table => {
+                let mut rows: Vec<String> = Vec::new();
+                if !b.headers.is_empty() {
+                    rows.push(
+                        b.headers
+                            .iter()
+                            .map(|c| inline_plain_text(c))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                for row in &b.rows {
+                    rows.push(
+                        row.iter()
+                            .map(|c| inline_plain_text(c))
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                }
+                rows.join("\r\n")
+            }
+        };
+        lines.push(text);
+    }
+    while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    let title = e
+        .doc
+        .title
+        .trim_end_matches(|c| c == '\r' || c == '\n')
+        .to_string();
+    let body = lines.join("\r\n");
+    let mut out = String::new();
+    if !title.is_empty() {
+        out.push_str(&title);
+    }
+    if !body.is_empty() {
+        if !out.is_empty() {
+            out.push_str("\r\n\r\n");
+        }
+        out.push_str(&body);
+    }
+    out
+}
+
+fn select_whole_note() {
+    sync_buf_to_doc();
+    let e = ed();
+    e.whole_selected = true;
+    e.selected_block = false;
+    e.target = TARGET_NONE;
+    e.comp_text.clear();
+    e.anchor = 0;
+    e.caret = 0;
+    e.caret_visible = false;
+}
+
+fn select_all_current_or_note() {
+    if ed().whole_selected {
+        return;
+    }
+    if ed().target == TARGET_NONE {
+        select_whole_note();
+        return;
+    }
+    let n = ed().buf.text.len() as i32;
+    let a = ed().anchor.min(ed().caret);
+    let b = ed().anchor.max(ed().caret);
+    if a <= 0 && b >= n {
+        select_whole_note();
+    } else {
+        select_all_buf();
+        position_ime();
+    }
+}
+
+fn copy_whole_note() {
+    let s = to_utf16(&note_plain_text());
+    if !s.is_empty() {
+        set_clipboard_text(&s);
+    }
+}
+
 fn commit_current_edit() {
     sync_buf_to_doc();
     invalidate_active_layout();
@@ -3041,6 +3113,7 @@ fn insert_text_input(raw: &[u16]) {
     if raw.is_empty() {
         return;
     }
+    ed().whole_selected = false;
     if ed().target == TARGET_NONE {
         let selected = ed().selected_block;
         let cur = ed().cur;
@@ -4708,6 +4781,9 @@ fn get_clipboard_text() -> Option<Vec<u16>> {
 }
 
 fn selected_plain_text() -> Vec<u16> {
+    if ed().whole_selected {
+        return to_utf16(&note_plain_text());
+    }
     if ed().target == TARGET_NONE {
         return Vec::new();
     }
@@ -4728,6 +4804,9 @@ fn do_copy() {
 }
 
 fn do_cut() {
+    if ed().whole_selected {
+        return;
+    }
     let s = selected_plain_text();
     if s.is_empty() {
         return;
@@ -4835,6 +4914,7 @@ fn focus_hit_text(h: &EditorHit, _sg: &Graphics) {
 }
 
 fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
+    ed().whole_selected = false;
     unsafe {
         SetFocus(hwnd);
     }
@@ -4960,6 +5040,7 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
 }
 
 fn editor_on_lbutton_dblclk(hwnd: HWND, px: i32, py: i32) {
+    ed().whole_selected = false;
     unsafe {
         SetFocus(hwnd);
     }
@@ -5088,6 +5169,10 @@ fn handle_keydown(vk: usize) {
     let ctrl = key_down(VK_CONTROL);
     let shift = key_down(VK_SHIFT);
     let alt = key_down(VK_MENU);
+    let keeps_whole = ctrl && !alt && (vk == b'C' as usize || vk == b'A' as usize);
+    if ed().whole_selected && !keeps_whole {
+        ed().whole_selected = false;
+    }
     ed().caret_visible = true;
     if ctrl && !alt {
         if vk == b'Z' as usize {
@@ -5103,12 +5188,9 @@ fn handle_keydown(vk: usize) {
             return;
         }
         if vk == b'A' as usize {
-            if ed().target != TARGET_NONE {
-                select_all_buf();
-                ed().comp_text.clear();
-                position_ime();
-                invalidate_editor();
-            }
+            select_all_current_or_note();
+            ed().comp_text.clear();
+            invalidate_editor();
             return;
         }
         if vk == b'C' as usize {
@@ -5199,6 +5281,9 @@ fn handle_char_input(wp: WPARAM) {
 }
 
 fn handle_ime_composition(hwnd: HWND, lp: LPARAM) {
+    if (lp & (GCS_RESULTSTR as isize)) != 0 {
+        ed().whole_selected = false;
+    }
     unsafe {
         let himc = ImmGetContext(hwnd);
         if himc.is_null() {
@@ -5269,6 +5354,7 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
         append_menu_str(menu, MF_STRING | sel_flags, 1002, "Copy");
         append_menu_str(menu, MF_STRING, 1003, "Paste");
         append_menu_str(menu, MF_STRING, 1004, "Select All");
+        append_menu_str(menu, MF_STRING, 1013, "Copy Entire Note");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         let in_flags = if inline_ok { 0 } else { MF_GRAYED };
         append_menu_str(menu, MF_STRING | in_flags, 1008, "Bold");
@@ -5297,14 +5383,10 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
             1002 => do_copy(),
             1003 => do_paste(),
             1004 => {
-                if ed().target == TARGET_NONE {
-                    focus_end_of_doc();
-                }
-                if ed().target != TARGET_NONE {
-                    select_all_buf();
-                    invalidate_editor();
-                }
+                select_all_current_or_note();
+                invalidate_editor();
             }
+            1013 => copy_whole_note(),
             1005 => do_undo(),
             1006 => do_redo(),
             1007 => {
@@ -5370,16 +5452,35 @@ pub unsafe extern "system" fn BlockEditorWndProc(
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            paint_editor(hwnd, hdc);
+            let mut rc = crate::ui::zero_rect();
+            GetClientRect(hwnd, &mut rc);
+            let w = std::cmp::max(1, rc.right);
+            let h = std::cmp::max(1, rc.bottom);
+            let mem = CreateCompatibleDC(hdc);
+            let bmp = CreateCompatibleBitmap(hdc, w, h);
+            let old = SelectObject(mem, bmp);
+            paint_editor(hwnd, mem);
+            BitBlt(hdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
             EndPaint(hwnd, &ps);
             return 0;
         }
         WM_TIMER => {
             if wp == 2 {
-                let e = ed();
-                if e.focused && e.target != TARGET_NONE {
-                    e.caret_visible = !e.caret_visible;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                if ed().focused && ed().target != TARGET_NONE {
+                    ed().caret_visible = !ed().caret_visible;
+                    let cg = caret_screen_rect();
+                    if cg.ok {
+                        let rc = RECT {
+                            left: cg.x as i32 - 4,
+                            top: cg.y as i32 - 2,
+                            right: cg.x as i32 + 8,
+                            bottom: (cg.y + cg.h) as i32 + 2,
+                        };
+                        InvalidateRect(hwnd, &rc, 1);
+                    }
                 }
                 return 0;
             }
@@ -5492,6 +5593,7 @@ pub fn block_editor_open(body: &str, focus_title: bool, select_all_title: bool) 
         e.doc.clear_history();
         e.target = TARGET_NONE;
         e.selected_block = false;
+        e.whole_selected = false;
         e.cur = 0;
         e.cell_row = -1;
         e.cell_col = 0;
@@ -5538,6 +5640,7 @@ pub fn block_editor_reload(body: &str) {
     e.doc.clear_history();
     e.target = TARGET_NONE;
     e.selected_block = false;
+    e.whole_selected = false;
     e.cur = 0;
     e.cell_row = -1;
     e.cell_col = 0;

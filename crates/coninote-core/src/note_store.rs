@@ -24,6 +24,18 @@ pub struct NoteStore {
     inner: Mutex<Inner>,
 }
 
+/// Only allow plain attachment file names (no path separators / traversal).
+pub fn sanitize_attachment_name(name: &str) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() || n == "." || n == ".." || n.len() > 240 {
+        return None;
+    }
+    if n.chars().any(|c| c == '/' || c == '\\' || c == ':' || c == '\0') {
+        return None;
+    }
+    Some(n.to_string())
+}
+
 fn read_file_all(p: &Path) -> String {
     match fs::read(p) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
@@ -637,11 +649,31 @@ impl NoteStore {
     }
 
     pub fn write_attachment_bytes(&self, filename: &str, bytes: &[u8]) -> bool {
-        let p = Path::new(&self.attachments_dir()).join(filename);
+        let name = match sanitize_attachment_name(filename) {
+            Some(n) => n,
+            None => return false,
+        };
+        let dir = self.attachments_dir();
+        let _ = fs::create_dir_all(&dir);
+        let p = Path::new(&dir).join(&name);
         if let Some(parent) = p.parent() {
             let _ = fs::create_dir_all(parent);
         }
         fs::write(&p, bytes).is_ok()
+    }
+
+    pub fn read_attachment_bytes(&self, filename: &str) -> Option<Vec<u8>> {
+        let name = sanitize_attachment_name(filename)?;
+        let p = Path::new(&self.attachments_dir()).join(&name);
+        fs::read(p).ok()
+    }
+
+    pub fn attachment_exists(&self, filename: &str) -> bool {
+        let name = match sanitize_attachment_name(filename) {
+            Some(n) => n,
+            None => return false,
+        };
+        Path::new(&self.attachments_dir()).join(&name).is_file()
     }
 
     pub fn load_ssh_config(&self) -> SshConfig {

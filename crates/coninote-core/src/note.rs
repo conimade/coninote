@@ -358,6 +358,36 @@ fn quote_yaml(s: &str) -> String {
     out
 }
 
+/// Characters allowed in a note tag / hashtag.
+///
+/// Letters and digits from any script (including CJK), `_`, `-`, `/` and
+/// emoji / combining marks are allowed. Punctuation and whitespace (including
+/// Chinese punctuation such as `，。！？、；：` and full-width brackets) are not,
+/// so `#中文，后面` yields the tag `中文` rather than swallowing the comma.
+pub fn is_tag_char(c: char) -> bool {
+    if c.is_alphanumeric() || c == '_' || c == '-' || c == '/' {
+        return true;
+    }
+    let u = c as u32;
+    (0x1F000..=0x1FAFF).contains(&u)
+        || (0x2600..=0x27BF).contains(&u)
+        || (0xFE00..=0xFE0F).contains(&u)
+        || u == 0x200D
+        || (0x0300..=0x036F).contains(&u)
+}
+
+/// Whether a `#` may start a tag after the given preceding character.
+///
+/// A tag can start at the beginning of text, after whitespace, or after
+/// punctuation (so `中文，#标签` and `【#标签】` work), but not inside a word,
+/// URL fragment or escape sequence (`C#`, `a#b`, `\#`).
+pub fn is_tag_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => !(is_tag_char(c) || c == '#' || c == '\\' || c == '&'),
+    }
+}
+
 pub fn extract_tags(markdown: &str) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     let mut add_unique = |t: &str| {
@@ -383,28 +413,21 @@ pub fn extract_tags(markdown: &str) -> Vec<String> {
             continue;
         }
         if b[i] == b'#' {
-            let at_boundary = i == 0
-                || b[i - 1] == b' '
-                || b[i - 1] == b'\n'
-                || b[i - 1] == b'\t'
-                || b[i - 1] == b'\r';
+            let at_boundary = is_tag_boundary(markdown[..i].chars().next_back());
             if at_boundary && i + 1 < b.len() {
-                let next = b[i + 1];
-                if next != b'#' && next != b' ' && next != b'\t' && next != b'\n' {
-                    let mut j = i + 1;
-                    while j < b.len() {
-                        let ch = b[j];
-                        if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-' || ch == b'/' || ch >= 0x80 {
-                            j += 1;
-                        } else {
-                            break;
-                        }
+                let mut j = i + 1;
+                let mut chars = markdown[j..].chars();
+                while let Some(ch) = chars.next() {
+                    if is_tag_char(ch) {
+                        j += ch.len_utf8();
+                    } else {
+                        break;
                     }
-                    if j > i + 1 {
-                        add_unique(&markdown[i + 1..j]);
-                        i = j;
-                        continue;
-                    }
+                }
+                if j > i + 1 {
+                    add_unique(&markdown[i + 1..j]);
+                    i = j;
+                    continue;
                 }
             }
         }

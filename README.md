@@ -9,17 +9,17 @@ A cross-platform **Apple Notes-inspired** note-taking app with a shared **native
   - Time-bucketed note list (`Pinned`, `Today`, `Yesterday`, `Previous 7 Days`, `Previous 30 Days`, `Older`)
   - Pinned notes, `#tag` extraction & filtering, `[[Wiki Links]]`, note locking (SHA-256 passcode hash)
   - Interactive checklists (`- [ ]` / `- [x]`) clickable directly in preview mode
-  - Attachments/images (`attachments/` directory synced alongside Markdown notes)
+  - Attachments/images (`attachments/` directory synced alongside Markdown notes over LAN and SSH)
   - Full-text search across titles, bodies, and tags
 - **Native Block Editor (Windows + Android)**
   - Notion-style block editing backed by the shared Rust `BlockDocument` core
   - Title, headings, to-do checklists, bulleted/numbered lists, quotes, code blocks (with language selector), LaTeX math blocks, tables (`+ Row` / `+ Column` / `Delete`), dividers, and images with captions
   - Slash command menu (`/`) and Markdown shortcuts (`# `, `## `, `### `, `- `, `1. `, `- [ ] `, `> `, triple-backtick code fence, `$ `)
-  - Inline bold/italic/strikethrough/code/links, undo/redo, selection, clipboard, keyboard block navigation, and IME composition
+  - Inline bold/italic/strikethrough/code/links, undo/redo, selection, clipboard (including select-all/copy of the entire note), keyboard block navigation, and IME composition
   - Windows: click anywhere in the preview (or double-click a note in the list) to switch directly into block editing
 - **Markdown & Offline LaTeX Math**
   - Headings, bold, italic, strikethrough, code blocks, blockquotes, lists, checklists, links, images
-  - Inline (`$...$`) and display (`$$...$$`) LaTeX math rendered 100% offline to clean HTML/CSS (fractions, square roots, superscripts/subscripts, Greek symbols, integrals, sums, limits, operators)
+  - Inline (`$...$`) and display (`$$...$$`) LaTeX math rendered 100% offline to clean HTML/CSS and readable Unicode in both editors (fractions, square roots, superscripts/subscripts, Greek symbols, integrals, sums, limits, operators)
 - **Cross-Platform Real-Time Collaborative Editing**
   - Windows and Android apps can edit the same note simultaneously
   - Deterministic prefix/suffix `EditOp` live diff broadcasting with Lamport clock ordering and 3-way line merge
@@ -46,6 +46,7 @@ coninote/
 │   │   │   ├── crdt.rs
 │   │   │   ├── json.rs
 │   │   │   ├── lan_sync.rs
+│   │   │   ├── latex.rs      # Shared LaTeX → Unicode pretty-printer
 │   │   │   ├── markdown.rs
 │   │   │   ├── note.rs
 │   │   │   ├── note_store.rs
@@ -90,8 +91,6 @@ The NSIS script lives in `installer/coninote.nsi` (with `installer/coninote.ico`
 
 This requires `makensis` on `PATH` (or set `NSIS_MAKENSIS` to its full path, e.g. `D:\soft\NSIS\makensis.exe`). The output is `dist\ConiNote-Setup-0.1.0.exe`.
 The installer per-user into `%LOCALAPPDATA%\Programs\ConiNote`, creates Desktop and Start Menu shortcuts, registers an uninstaller under `HKCU`, and supports silent install/uninstall (`/S`, `/D=<dir>`).
-
-### Android (Kotlin + Rust JNI via Gradle + NDK)
 
 ### Android (Kotlin + Rust JNI via Gradle + NDK)
 

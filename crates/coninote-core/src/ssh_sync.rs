@@ -24,6 +24,98 @@ fn shell_quote_single(s: &str) -> String {
     out
 }
 
+fn b64_encode(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    let mut i = 0usize;
+    while i + 2 < bytes.len() {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8) | bytes[i + 2] as u32;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push(T[(n & 63) as usize] as char);
+        i += 3;
+    }
+    let rem = bytes.len() - i;
+    if rem == 1 {
+        let n = (bytes[i] as u32) << 16;
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((bytes[i] as u32) << 16) | ((bytes[i + 1] as u32) << 8);
+        out.push(T[((n >> 18) & 63) as usize] as char);
+        out.push(T[((n >> 12) & 63) as usize] as char);
+        out.push(T[((n >> 6) & 63) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::new();
+    for b in s.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if b == b'=' {
+            break;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() / 4 * 3);
+    let mut i = 0usize;
+    while i + 1 < vals.len() {
+        let a = vals[i] as u32;
+        let b = vals[i + 1] as u32;
+        if i + 2 < vals.len() {
+            let c = vals[i + 2] as u32;
+            out.push(((a << 2) | (b >> 4)) as u8);
+            if i + 3 < vals.len() {
+                let d = vals[i + 3] as u32;
+                out.push((((b & 15) << 4) | (c >> 2)) as u8);
+                out.push((((c & 3) << 6) | d) as u8);
+            } else {
+                out.push((((b & 15) << 4) | (c >> 2)) as u8);
+            }
+        } else {
+            out.push(((a << 2) | (b >> 4)) as u8);
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+fn push_attachment_remote(
+    inner: &SshInner,
+    cfg: &SshConfig,
+    rdir: &str,
+    name: &str,
+) -> bool {
+    let bytes = match inner.store.read_attachment_bytes(name) {
+        Some(b) if !b.is_empty() => b,
+        _ => return false,
+    };
+    let remote_path = format!("{}/attachments/{}", rdir, name);
+    let cmd = format!(
+        "mkdir -p {}/attachments && base64 -d > {}",
+        rdir,
+        shell_quote_single(&remote_path)
+    );
+    let b64 = b64_encode(&bytes);
+    let (ok, _) = inner.run_ssh_command(cfg, &cmd, Some(&b64));
+    ok
+}
+
 struct SshInner {
     store: Arc<NoteStore>,
     cfg: Mutex<SshConfig>,
@@ -194,6 +286,51 @@ impl SshInner {
         }
         self.connected.store(true, Ordering::SeqCst);
 
+        // Pull attachments that exist on the remote but not locally yet.
+        let mut seen_remote_att: BTreeMap<String, String> = BTreeMap::new();
+        let att_list_cmd = format!(
+            "for f in {rdir}/attachments/*; do [ -f \"$f\" ] && echo \"$(basename \"$f\")|$(stat -c %Y \"$f\" 2>/dev/null || echo 0)\"; done",
+            rdir = rdir
+        );
+        let (_att_list_ok, att_list_out) = self.run_ssh_command(&cfg, &att_list_cmd, None);
+        let mut pulled_att = 0i32;
+        for raw_line in att_list_out.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let sep = match line.find('|') {
+                Some(s) => s,
+                None => continue,
+            };
+            let name = line[..sep].to_string();
+            if crate::note_store::sanitize_attachment_name(&name).is_none() {
+                continue;
+            }
+            seen_remote_att.insert(name.clone(), line[sep + 1..].to_string());
+            if self.store.attachment_exists(&name) {
+                continue;
+            }
+            let cat_cmd = format!(
+                "base64 < {}/attachments/{} | tr -d '\\n'",
+                rdir,
+                shell_quote_single(&name)
+            );
+            let (cat_ok, b64) = self.run_ssh_command(&cfg, &cat_cmd, None);
+            if cat_ok {
+                if let Some(bytes) = b64_decode(&b64) {
+                    if self.store.write_attachment_bytes(&name, &bytes) {
+                        pulled_att += 1;
+                        let cb = self.on_note_updated.lock().unwrap().clone();
+                        if let Some(cb) = cb {
+                            for n in self.store.list_notes("All Notes", "", "", true) {
+                                if crate::note::extract_attachments(&n.body).iter().any(|a| a == &name) {
+                                    cb(&n.id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         let mut seen_remote: BTreeMap<String, String> = BTreeMap::new();
         let mut pulled = 0i32;
         let mut pushed = 0i32;
@@ -255,7 +392,18 @@ impl SshInner {
         }
 
         let local_notes = self.store.list_notes("All Notes", "", "", true);
+        let mut pushed_att = 0i32;
+        let mut pushed_att_names: BTreeMap<String, bool> = BTreeMap::new();
         for n in &local_notes {
+            for name in crate::note::extract_attachments(&n.body) {
+                if seen_remote_att.contains_key(&name) || pushed_att_names.contains_key(&name) {
+                    continue;
+                }
+                pushed_att_names.insert(name.clone(), true);
+                if push_attachment_remote(self, &cfg, &rdir, &name) {
+                    pushed_att += 1;
+                }
+            }
             let fname = format!("{}.md", n.id);
             let seen = seen_remote.contains_key(&fname);
             let needs_push = {
@@ -281,7 +429,14 @@ impl SshInner {
             }
         }
 
-        let msg = format!("SSH synced ({} pulled, {} pushed)", pulled, pushed);
+        let msg = if pushed_att > 0 || pulled_att > 0 {
+            format!(
+                "SSH synced ({} pulled, {} pushed, {} images)",
+                pulled, pushed, pulled_att + pushed_att
+            )
+        } else {
+            format!("SSH synced ({} pulled, {} pushed)", pulled, pushed)
+        };
         if let Some(m) = out_message {
             *m = msg.clone();
         }
@@ -324,6 +479,9 @@ impl SshInner {
                     .unwrap()
                     .insert(n.id.clone(), n.body.clone());
                 inner.connected.store(true, Ordering::SeqCst);
+                for name in crate::note::extract_attachments(&n.body) {
+                    push_attachment_remote(&inner, &cfg, &rdir, &name);
+                }
             }
         });
     }

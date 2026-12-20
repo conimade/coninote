@@ -399,6 +399,17 @@ unsafe fn invalidate_all() {
     }
 }
 
+/// Invalidate the main window and preview pane without touching the block editor.
+/// Used while editing so background saves/notifications never repaint (and flicker) the editor.
+unsafe fn invalidate_shell() {
+    if !g().hwnd.is_null() {
+        InvalidateRect(g().hwnd, std::ptr::null(), FALSE);
+    }
+    if !g().hwnd_preview.is_null() {
+        InvalidateRect(g().hwnd_preview, std::ptr::null(), FALSE);
+    }
+}
+
 pub fn invalidate_preview() {
     unsafe {
         let h = g().hwnd_preview;
@@ -455,7 +466,7 @@ unsafe fn reload_data() {
 
     // Sidebar model
     let mut side: Vec<SideItem> = Vec::new();
-    side.push(mk(0, "", "iCloud", 0, 0));
+    side.push(mk(0, "", "coninote", 0, 0));
     side.push(mk(1, "All Notes", "All Notes", count_of("All Notes"), ICON_NOTE));
     side.push(mk(
         2,
@@ -672,7 +683,7 @@ unsafe fn save_editor(force: bool) {
         g().dirty = false;
         g().last_saved_body = new_body;
         reload_data();
-        invalidate_all();
+        invalidate_shell();
     }
 }
 
@@ -3898,7 +3909,11 @@ unsafe extern "system" fn MainWndProc(
                 }
                 layout_children();
             }
-            invalidate_all();
+            if editing {
+                invalidate_shell();
+            } else {
+                invalidate_all();
+            }
             refresh_status();
             0
         }

@@ -133,6 +133,55 @@ internal class BlockEditorController(
 
     fun exportMarkdown(): String = NativeCore.blockDocumentExport()
 
+    fun notePlainText(): String {
+        val fe = focusedEdit
+        val fc = focusedCtx
+        if (fe != null && fc != null && fe.hasFocus() && !fc.suppress && !readOnly) {
+            try { commitEdit(fe, fc) } catch (_: Throwable) {}
+        }
+        val lines = ArrayList<String>()
+        var num = 0
+        for (b in blocks) {
+            if (b.type != "numbered") num = 0
+            val line = when (b.type) {
+                "paragraph", "heading1", "heading2", "heading3", "bullet", "numbered", "todo", "quote" -> {
+                    var t = BlockMarkdown.plainInline(b.text)
+                    when (b.type) {
+                        "bullet" -> t = "\u2022 $t"
+                        "numbered" -> {
+                            num += 1
+                            t = "$num. $t"
+                        }
+                        "todo" -> t = (if (b.checked) "\u2611" else "\u2610") + " " + t
+                        "quote" -> t = "> $t"
+                    }
+                    if (b.indent > 0) t = "  ".repeat(b.indent.coerceAtMost(8)) + t
+                    t
+                }
+                "code" -> b.text
+                "math" -> b.text.split("\n").joinToString("\r\n") { BlockMarkdown.prettyMath(it) }
+                "image" -> "[image] " + (if (b.text.trim().isEmpty()) b.src else b.text)
+                "divider" -> "---"
+                "table" -> {
+                    val rows = ArrayList<String>()
+                    if (b.headers.isNotEmpty()) rows.add(b.headers.joinToString(" | ") { BlockMarkdown.plainInline(it) })
+                    for (row in b.rows) rows.add(row.joinToString(" | ") { BlockMarkdown.plainInline(it) })
+                    rows.joinToString("\r\n")
+                }
+                else -> BlockMarkdown.plainInline(b.text)
+            }
+            lines.add(line)
+        }
+        while (lines.isNotEmpty() && lines.last().isEmpty()) lines.removeAt(lines.size - 1)
+        val t = title.trimEnd('\r', '\n')
+        val body = lines.joinToString("\r\n")
+        return when {
+            t.isEmpty() -> body
+            body.isEmpty() -> t
+            else -> t + "\r\n\r\n" + body
+        }
+    }
+
     fun currentTitle(): String = title.trim().ifEmpty { "New Note" }
 
     private fun parseDoc(json: String) {

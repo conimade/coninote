@@ -114,6 +114,40 @@ fn send_json_frame(conn: &Arc<Connection>, json_str: &str) {
     }
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if b.len() % 2 != 0 {
+        return None;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    let mut i = 0usize;
+    while i + 1 < b.len() {
+        let hi = val(b[i])?;
+        let lo = val(b[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
 fn recv_exact(stream: &TcpStream, buf: &mut [u8]) -> bool {
     let mut r: &TcpStream = stream;
     r.read_exact(buf).is_ok()
@@ -249,6 +283,52 @@ impl LanInner {
         }
         msg["notes"] = arr;
         send_json_frame(conn, &msg.dump());
+    }
+
+    fn send_attachment_data(&self, conn: &Arc<Connection>, note_id: &str, name: &str) {
+        if let Some(bytes) = self.store.read_attachment_bytes(name) {
+            if bytes.is_empty() {
+                return;
+            }
+            let mut msg = Json::object();
+            msg["type"] = Json::from("attachment_data");
+            msg["note_id"] = Json::from(note_id);
+            msg["name"] = Json::from(name);
+            msg["data"] = Json::from(hex_encode(&bytes).as_str());
+            send_json_frame(conn, &msg.dump());
+        }
+    }
+
+    fn send_note_attachments(&self, conn: &Arc<Connection>, note_id: &str) {
+        if let Some(n) = self.store.get_note(note_id) {
+            let names = crate::note::extract_attachments(&n.body);
+            for name in names {
+                self.send_attachment_data(conn, &n.id, &name);
+            }
+        }
+    }
+
+    fn request_missing_attachments(&self, conn: &Arc<Connection>, note_id: &str) {
+        if let Some(n) = self.store.get_note(note_id) {
+            for name in crate::note::extract_attachments(&n.body) {
+                if !self.store.attachment_exists(&name) {
+                    let mut req = Json::object();
+                    req["type"] = Json::from("request_attachment");
+                    req["note_id"] = Json::from(n.id.as_str());
+                    req["name"] = Json::from(name.as_str());
+                    send_json_frame(conn, &req.dump());
+                }
+            }
+        }
+    }
+
+    fn send_snapshot_to(&self, conn: &Arc<Connection>, note: &crate::note::Note) {
+        let mut snap = Json::object();
+        snap["type"] = Json::from("note_snapshot");
+        let (parsed, _) = Json::parse(&note_to_json_str(note));
+        snap["note"] = parsed;
+        send_json_frame(conn, &snap.dump());
+        self.send_note_attachments(conn, &note.id);
     }
 
     fn broadcast_json(&self, json_str: &str, exclude_device_id: &str) {
@@ -403,11 +483,12 @@ impl LanInner {
                             req["note_id"] = Json::from(id.as_str());
                             send_json_frame(conn, &req.dump());
                         } else if local.lamport_clock > remote_clk {
-                            let mut snap = Json::object();
-                            snap["type"] = Json::from("note_snapshot");
-                            let (parsed, _) = Json::parse(&note_to_json_str(&local));
-                            snap["note"] = parsed;
-                            send_json_frame(conn, &snap.dump());
+                            self.send_snapshot_to(conn, &local);
+                        } else {
+                            // Same note version: exchange any attachments either side is missing
+                            // (also picks up images for notes synced before attachment sync existed).
+                            self.send_note_attachments(conn, &local.id);
+                            self.request_missing_attachments(conn, &local.id);
                         }
                     }
                 }
@@ -415,21 +496,44 @@ impl LanInner {
         } else if typ == "request_note" {
             let id = j.at("note_id").as_str().to_string();
             if let Some(n) = self.store.get_note(&id) {
-                let mut snap = Json::object();
-                snap["type"] = Json::from("note_snapshot");
-                let (parsed, _) = Json::parse(&note_to_json_str(&n));
-                snap["note"] = parsed;
-                send_json_frame(conn, &snap.dump());
+                self.send_snapshot_to(conn, &n);
             }
         } else if typ == "note_snapshot" {
             if !self.auto_sync.load(Ordering::SeqCst) {
                 return;
             }
             if let Some(n) = json_str_to_note(&j.at("note").dump()) {
-                if self.store.upsert_remote_note(&n, "") {
+                let changed = self.store.upsert_remote_note(&n, "");
+                self.request_missing_attachments(conn, &n.id);
+                if changed {
                     let cb = self.callbacks.lock().unwrap().on_note_changed.clone();
                     if let Some(cb) = cb {
                         cb(&n.id, &conn.dev_name());
+                    }
+                }
+            }
+        } else if typ == "request_attachment" {
+            let note_id = j.at("note_id").as_str().to_string();
+            let name = j.at("name").as_str().to_string();
+            self.send_attachment_data(conn, &note_id, &name);
+        } else if typ == "attachment_data" {
+            if !self.auto_sync.load(Ordering::SeqCst) {
+                return;
+            }
+            let name = j.at("name").as_str().to_string();
+            let data = j.at("data").as_str();
+            if let Some(bytes) = hex_decode(data) {
+                let note_id = j.at("note_id").as_str().to_string();
+                // Avoid rewriting when the exact same file already exists.
+                let same = self
+                    .store
+                    .read_attachment_bytes(&name)
+                    .map(|old| old == bytes)
+                    .unwrap_or(false);
+                if !same && self.store.write_attachment_bytes(&name, &bytes) {
+                    let cb = self.callbacks.lock().unwrap().on_note_changed.clone();
+                    if let Some(cb) = cb {
+                        cb(&note_id, &conn.dev_name());
                     }
                 }
             }
@@ -926,6 +1030,19 @@ impl LanSyncManager {
         let (parsed, _) = Json::parse(&note_to_json_str(note));
         snap["note"] = parsed;
         self.inner.broadcast_json(&snap.dump(), "");
+        for name in crate::note::extract_attachments(&note.body) {
+            if let Some(bytes) = self.inner.store.read_attachment_bytes(&name) {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let mut am = Json::object();
+                am["type"] = Json::from("attachment_data");
+                am["note_id"] = Json::from(note.id.as_str());
+                am["name"] = Json::from(name.as_str());
+                am["data"] = Json::from(hex_encode(&bytes).as_str());
+                self.inner.broadcast_json(&am.dump(), "");
+            }
+        }
     }
 
     pub fn broadcast_note_op(&self, op: &EditOp) {

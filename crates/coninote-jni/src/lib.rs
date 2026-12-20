@@ -98,6 +98,78 @@ static G_BLOCK_DOC: Mutex<Option<BlockDocument>> = Mutex::new(None);
 static G_VM: AtomicPtr<JavaVm> = AtomicPtr::new(ptr::null_mut());
 static G_LISTENER: AtomicUsize = AtomicUsize::new(0);
 
+/// Decode JNI modified UTF-8 (CESU-8 / MUTF-8) into a Rust String.
+/// Java/JNI uses modified UTF-8 where supplementary characters are encoded as
+/// surrogate pairs (6 bytes) and NUL is encoded as C0 80.
+fn decode_modified_utf8(bytes: &[u8]) -> String {
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b0 = bytes[i];
+        if b0 < 0x80 {
+            units.push(b0 as u16);
+            i += 1;
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < bytes.len() {
+            let b1 = bytes[i + 1];
+            units.push((((b0 & 0x1F) as u16) << 6) | ((b1 & 0x3F) as u16));
+            i += 2;
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            units.push(
+                (((b0 & 0x0F) as u16) << 12)
+                    | (((b1 & 0x3F) as u16) << 6)
+                    | ((b2 & 0x3F) as u16),
+            );
+            i += 3;
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < bytes.len() {
+            let cp = (((b0 & 0x07) as u32) << 18)
+                | (((bytes[i + 1] & 0x3F) as u32) << 12)
+                | (((bytes[i + 2] & 0x3F) as u32) << 6)
+                | ((bytes[i + 3] & 0x3F) as u32);
+            if let Some(ch) = char::from_u32(cp) {
+                let mut buf = [0u16; 2];
+                for u in ch.encode_utf16(&mut buf) {
+                    units.push(*u);
+                }
+            }
+            i += 4;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// Encode a Rust String into JNI modified UTF-8 (CESU-8).
+fn encode_modified_utf8(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        let c = ch as u32;
+        if c == 0 {
+            out.push(0xC0);
+            out.push(0x80);
+        } else if c < 0x80 {
+            out.push(c as u8);
+        } else if c < 0x800 {
+            out.push(0xC0 | ((c >> 6) as u8));
+            out.push(0x80 | ((c & 0x3F) as u8));
+        } else if c < 0x10000 {
+            out.push(0xE0 | ((c >> 12) as u8));
+            out.push(0x80 | (((c >> 6) & 0x3F) as u8));
+            out.push(0x80 | ((c & 0x3F) as u8));
+        } else {
+            let v = c - 0x10000;
+            for u in [0xD800 + (v >> 10), 0xDC00 + (v & 0x3FF)] {
+                out.push(0xE0 | ((u >> 12) as u8));
+                out.push(0x80 | (((u >> 6) & 0x3F) as u8));
+                out.push(0x80 | ((u & 0x3F) as u8));
+            }
+        }
+    }
+    out
+}
+
 unsafe fn jstr_to_utf8(env: *mut JniEnv, s: jstring) -> String {
     if s.is_null() {
         return String::new();
@@ -108,16 +180,16 @@ unsafe fn jstr_to_utf8(env: *mut JniEnv, s: jstring) -> String {
     if chars.is_null() {
         return String::new();
     }
-    let out = CStr::from_ptr(chars).to_string_lossy().into_owned();
+    let out = decode_modified_utf8(CStr::from_ptr(chars).to_bytes());
     release(env, s, chars);
     out
 }
 
 unsafe fn utf8_to_jstr(env: *mut JniEnv, s: &str) -> jstring {
     let new_str: FnNewStringUTF = env_fn(env, IDX_NEW_STRING_UTF);
-    let bytes = s.as_bytes();
-    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-    let c = CString::new(&bytes[..len]).unwrap_or_else(|_| CString::new("").unwrap());
+    let encoded = encode_modified_utf8(s);
+    let len = encoded.iter().position(|&b| b == 0).unwrap_or(encoded.len());
+    let c = CString::new(&encoded[..len]).unwrap_or_else(|_| CString::new("").unwrap());
     new_str(env, c.as_ptr())
 }
 
@@ -1155,6 +1227,16 @@ pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_blockDocumentRedo(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_prettyLatex(
+    env: *mut JniEnv,
+    _obj: jobject,
+    latex: jstring,
+) -> jstring {
+    let input = jstr_to_utf8(env, latex);
+    utf8_to_jstr(env, &pretty_latex(&input))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_blockParseInlineJson(
     env: *mut JniEnv,
     _obj: jobject,
@@ -1196,4 +1278,20 @@ pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_blockDetectShortcutJso
     o["checked"] = Json::from(sc.checked);
     o["consumed"] = Json::from(sc.consumed as i64);
     utf8_to_jstr(env, &o.dump())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modified_utf8_roundtrip() {
+        for s in ["hello", "中文 #测试中文tag", "😀 #emoji", "a\0b"] {
+            let enc = encode_modified_utf8(s);
+            assert_eq!(decode_modified_utf8(&enc), s);
+        }
+        // CESU-8 / modified UTF-8 surrogate pair for U+1F600.
+        let cesu = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
+        assert_eq!(decode_modified_utf8(&cesu), "😀");
+    }
 }

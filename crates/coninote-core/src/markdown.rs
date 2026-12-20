@@ -401,16 +401,14 @@ fn render_inline(text: &str, opts: &RenderOptions) -> String {
             }
         }
         if b[i] == b'#'
-            && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t')
+            && crate::note::is_tag_boundary(if i == 0 { None } else { text[..i].chars().next_back() })
             && i + 1 < b.len()
-            && b[i + 1] != b'#'
-            && b[i + 1] != b' '
         {
             let mut j = i + 1;
-            while j < b.len() {
-                let ch = b[j];
-                if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'-' || ch == b'/' || ch >= 0x80 {
-                    j += 1;
+            let mut tag_chars = text[j..].chars();
+            while let Some(ch) = tag_chars.next() {
+                if crate::note::is_tag_char(ch) {
+                    j += ch.len_utf8();
                 } else {
                     break;
                 }

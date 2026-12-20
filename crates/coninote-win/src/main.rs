@@ -2,6 +2,7 @@
 #![allow(non_snake_case, dead_code, clippy::all, static_mut_refs)]
 //! ConiNote Windows desktop entry point (ported from windows/src/main.cpp).
 
+mod anim;
 mod gdi;
 mod ui;
 mod ui_common;
@@ -50,7 +51,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::gdi::{Graphics, Pen, RectF, SolidBrush};
+use crate::anim::{mix_color, transition_progress, Easing};
+use crate::gdi::{with_alpha, Graphics, Pen, RectF, SolidBrush};
 use crate::ui::{
     br_search, br_white, col, fonts, g, rect, zero_rect, BtnRect, Hit, Row, SideItem, HK_NEWFOLDER,
     HK_NONE, HK_NOTE,
@@ -62,7 +64,7 @@ use crate::ui::{
 };
 use crate::ui_block_editor::{
     block_editor_exec, block_editor_export, block_editor_focus_body_line, block_editor_focus_title,
-    block_editor_insert_image, block_editor_open, block_editor_reload, block_editor_set_bounds,
+    block_editor_insert_image, block_editor_open, block_editor_reload,
     BlockEditorWndProc,
 };
 use crate::ui_common::{
@@ -219,6 +221,170 @@ unsafe fn has_active_note() -> bool {
     engine().unwrap().store().get_note(&id).is_some()
 }
 
+fn now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+unsafe fn invalidate_main() {
+    if !g().hwnd.is_null() {
+        InvalidateRect(g().hwnd, std::ptr::null(), FALSE);
+    }
+}
+
+unsafe fn ensure_anim_timer() {
+    if g().anim_timer_on || g().hwnd.is_null() {
+        return;
+    }
+    SetTimer(g().hwnd, 3, 16, None);
+    g().anim_timer_on = true;
+}
+
+unsafe fn set_hover_target(kind: i32, id: i32, index: i32) {
+    if g().hover_cur_kind == kind && g().hover_cur_id == id && g().hover_cur_index == index {
+        return;
+    }
+    let now = now_ms();
+    let cur_val = g().hover_cur_anim.get(now);
+    let prev_key_matches = g().hover_prev_kind == kind
+        && g().hover_prev_id == id
+        && g().hover_prev_index == index;
+    let new_start = if prev_key_matches {
+        g().hover_prev_anim.get(now)
+    } else {
+        0.0
+    };
+    let old_kind = g().hover_cur_kind;
+    let old_id = g().hover_cur_id;
+    let old_index = g().hover_cur_index;
+    {
+        let s = g();
+        s.hover_prev_kind = old_kind;
+        s.hover_prev_id = old_id;
+        s.hover_prev_index = old_index;
+        s.hover_prev_anim.snap(cur_val);
+        s.hover_prev_anim.set_target(now, 0.0, 160.0, Easing::EaseOutCubic);
+        s.hover_cur_kind = kind;
+        s.hover_cur_id = id;
+        s.hover_cur_index = index;
+        s.hover_cur_anim.snap(new_start);
+        s.hover_cur_anim.set_target(now, 1.0, 140.0, Easing::EaseOutCubic);
+        s.hover_kind = kind;
+        s.hover_id = id;
+        s.hover_index = index;
+    }
+    ensure_anim_timer();
+    invalidate_main();
+}
+
+unsafe fn hover_t(kind: i32, id: i32, index: i32) -> f32 {
+    let now = now_ms();
+    let s = g();
+    if s.hover_cur_kind == kind && s.hover_cur_id == id && s.hover_cur_index == index {
+        s.hover_cur_anim.get(now)
+    } else if s.hover_prev_kind == kind
+        && s.hover_prev_id == id
+        && s.hover_prev_index == index
+    {
+        s.hover_prev_anim.get(now)
+    } else {
+        0.0
+    }
+}
+
+unsafe fn start_note_transition() {
+    let now = now_ms();
+    g().note_trans_start = now;
+    g().note_trans_dur = 230.0;
+    ensure_anim_timer();
+    invalidate_preview();
+}
+
+unsafe fn start_list_transition() {
+    let now = now_ms();
+    g().list_trans_start = now;
+    g().list_trans_dur = 240.0;
+    ensure_anim_timer();
+    invalidate_main();
+}
+
+/// Snapshot the outgoing pane (preview when entering edit mode, editor when
+/// leaving it) so the incoming pane can crossfade over it.
+unsafe fn capture_edit_snapshot(from_editor: bool) {
+    g().trans_bmp = None;
+    let w = g().editor_w;
+    let h = max(1, g().H - S(52));
+    if w <= 1 || h <= 1 {
+        return;
+    }
+    let cb = match crate::anim::CanvasBitmap::new(w, h) {
+        Some(cb) => cb,
+        None => return,
+    };
+    if from_editor {
+        if !g().hwnd_editor.is_null() {
+            crate::ui_block_editor::paint_editor(g().hwnd_editor, cb.hdc);
+            g().trans_bmp = Some(cb);
+        }
+    } else if !g().hwnd_preview.is_null() {
+        crate::ui_preview::paint_preview(g().hwnd_preview, cb.hdc);
+        g().trans_bmp = Some(cb);
+    }
+}
+
+/// Called at the end of preview/editor painting while an edit-mode transition
+/// is in flight; blends the captured outgoing pane over the incoming one.
+pub(crate) unsafe fn blend_transition_snapshot(hdc: HDC, dest_is_preview: bool, w: i32, h: i32) {
+    if !g().edit_t.anim.active || dest_is_preview != g().trans_from_editor {
+        return;
+    }
+    let now = now_ms();
+    let t = g().edit_t.get(now).clamp(0.0, 1.0);
+    // edit_t is the edit-mode amount (0 = preview, 1 = editor). The outgoing
+    // pane snapshot is fully opaque at the start of either direction and fades
+    // out over the incoming pane.
+    let fade = if dest_is_preview { t } else { 1.0 - t };
+    let alpha = (fade.clamp(0.0, 1.0) * 255.0).round() as u8;
+    if alpha == 0 {
+        return;
+    }
+    if let Some(cb) = g().trans_bmp.as_ref() {
+        if cb.w == w && cb.h == h {
+            crate::anim::alpha_blend(hdc, cb, 0, 0, w, h, alpha);
+        }
+    }
+}
+
+unsafe fn animate_edit_to(on: bool) {
+    let now = now_ms();
+    let target = if on { 1.0 } else { 0.0 };
+    g().trans_from_editor = !on;
+    capture_edit_snapshot(!on);
+    // Crossfade keyframes: quick lift-off and a soft settle.
+    let from = g().edit_t.get(now).clamp(0.0, 1.0);
+    if (from - target).abs() < 0.001 && !g().edit_t.anim.active {
+        g().edit_t.snap(target);
+        return;
+    }
+    g().edit_t.start_keyframes(
+        now,
+        target,
+        220.0,
+        &[
+            (0.0, from, Easing::Linear),
+            (0.62, from + (target - from) * 0.86, Easing::EaseOutCubic),
+            (1.0, target, Easing::EaseOutCubic),
+        ],
+    );
+    ensure_anim_timer();
+}
+
+unsafe fn end_edit_mode_animated() {
+    if g().edit_mode {
+        g().edit_mode = false;
+        animate_edit_to(false);
+    }
+}
+
 unsafe fn button_rect(id: i32, out: Option<&mut RECT>) -> bool {
     let buttons = g().buttons.clone();
     for b in &buttons {
@@ -332,7 +498,8 @@ unsafe fn compute_layout() {
     GetClientRect(g().hwnd, &mut rc);
     g().W = max(1, rc.right);
     g().H = max(1, rc.bottom);
-    g().sidebar_w = if g().sidebar_visible { S(236) } else { 0 };
+    let sb_t = g().sidebar_anim.get(now_ms()).clamp(0.0, 1.0);
+    g().sidebar_w = (S(236) as f32 * sb_t).round() as i32;
     g().list_w = S(336);
     let min_editor = S(320);
     if g().W - g().sidebar_w - g().list_w < min_editor {
@@ -357,33 +524,65 @@ unsafe fn layout_children() {
     if g().hwnd.is_null() {
         return;
     }
-    if !g().hwnd_search.is_null() {
-        MoveWindow(
-            g().hwnd_search,
-            g().search_x + S(28),
-            g().search_y + S(4),
-            max(S(40), g().search_w - S(36)),
-            g().search_h - S(8),
-            TRUE,
-        );
-    }
-    if !g().hwnd_preview.is_null() {
-        MoveWindow(
-            g().hwnd_preview,
-            g().editor_x,
-            S(52),
-            g().editor_w,
-            g().H - S(52),
-            TRUE,
-        );
-    }
     let edit_ui = g().edit_mode && can_edit_active();
-    if !g().hwnd_editor.is_null() {
-        block_editor_set_bounds();
-        ShowWindow(g().hwnd_editor, if edit_ui { SW_SHOW } else { SW_HIDE });
+
+    if !g().hwnd_search.is_null() {
+        let x = g().search_x + S(28);
+        let y = g().search_y + S(4);
+        let w = max(S(40), g().search_w - S(36));
+        let h = g().search_h - S(8);
+        let rc = rect(x, y, x + w, y + h);
+        let old = g().child_search_rc;
+        if rc.left != old.left || rc.top != old.top || rc.right != old.right || rc.bottom != old.bottom
+        {
+            MoveWindow(g().hwnd_search, x, y, w, h, TRUE);
+            g().child_search_rc = rc;
+        }
     }
+
+    let ey = S(52);
+    let ew = g().editor_w.max(1);
+    let eh = max(1, g().H - ey);
+    let ex = g().editor_x;
+
     if !g().hwnd_preview.is_null() {
-        ShowWindow(g().hwnd_preview, if edit_ui { SW_HIDE } else { SW_SHOW });
+        let h = g().hwnd_preview;
+        let rc = rect(ex, ey, ex + ew, ey + eh);
+        let old = g().child_preview_rc;
+        if rc.left != old.left || rc.top != old.top || rc.right != old.right || rc.bottom != old.bottom
+        {
+            MoveWindow(h, ex, ey, ew, eh, TRUE);
+            g().child_preview_rc = rc;
+        }
+        let want = !edit_ui;
+        if want != g().preview_shown {
+            ShowWindow(h, if want { SW_SHOW } else { SW_HIDE });
+            g().preview_shown = want;
+            if want {
+                InvalidateRect(h, std::ptr::null(), FALSE);
+                UpdateWindow(h);
+            }
+        }
+    }
+
+    if !g().hwnd_editor.is_null() {
+        let h = g().hwnd_editor;
+        let rc = rect(ex, ey, ex + ew, ey + eh);
+        let old = g().child_editor_rc;
+        if rc.left != old.left || rc.top != old.top || rc.right != old.right || rc.bottom != old.bottom
+        {
+            MoveWindow(h, ex, ey, ew, eh, TRUE);
+            g().child_editor_rc = rc;
+        }
+        let want_show = edit_ui;
+        if want_show != g().editor_shown {
+            ShowWindow(h, if want_show { SW_SHOW } else { SW_HIDE });
+            g().editor_shown = want_show;
+            if want_show {
+                InvalidateRect(h, std::ptr::null(), 0);
+                UpdateWindow(h);
+            }
+        }
     }
 }
 
@@ -593,6 +792,11 @@ unsafe fn reload_data() {
     if g().list_scroll < 0 {
         g().list_scroll = 0;
     }
+    if !g().list_scroll_anim.active {
+        g().list_scroll_anim.snap(g().list_scroll as f32);
+    } else if g().list_scroll_anim.target > max_list as f32 {
+        g().list_scroll_anim.target = max_list as f32;
+    }
 
     let mut side_content = S(12);
     for _ in 0..g().side.len() {
@@ -607,6 +811,11 @@ unsafe fn reload_data() {
     }
     if g().sidebar_scroll < 0 {
         g().sidebar_scroll = 0;
+    }
+    if !g().sidebar_scroll_anim.active {
+        g().sidebar_scroll_anim.snap(g().sidebar_scroll as f32);
+    } else if g().sidebar_scroll_anim.target > max_side as f32 {
+        g().sidebar_scroll_anim.target = max_side as f32;
     }
 
     if !g().note_id.is_empty() {
@@ -651,6 +860,7 @@ unsafe fn ensure_selection_in_rows() {
     } else {
         g().note_id.clear();
         g().preview_scroll = 0;
+        g().preview_scroll_anim.snap(0.0);
         load_editor_text();
         invalidate_all();
     }
@@ -696,6 +906,7 @@ unsafe fn load_editor_text() {
         block_editor_reload("");
         g().loading = false;
         g().dirty = false;
+        start_note_transition();
         return;
     }
     let id = g().note_id.clone();
@@ -705,6 +916,7 @@ unsafe fn load_editor_text() {
         block_editor_reload("");
         g().loading = false;
         g().dirty = false;
+        start_note_transition();
         return;
     }
     let body = note.unwrap().body.clone();
@@ -713,6 +925,7 @@ unsafe fn load_editor_text() {
     g().loading = false;
     g().dirty = false;
     g().last_saved_body = body;
+    start_note_transition();
 }
 
 unsafe fn set_edit_mode(on: bool) {
@@ -739,6 +952,7 @@ unsafe fn set_edit_mode(on: bool) {
             g().dirty = false;
         }
     }
+    animate_edit_to(on);
     layout_children();
     invalidate_all();
     if on && !g().hwnd_editor.is_null() {
@@ -774,15 +988,16 @@ unsafe fn open_note(id: &str, push_history: bool) {
     }
     if id == g().note_id {
         save_editor(true);
-        g().edit_mode = false;
+        end_edit_mode_animated();
         layout_children();
         invalidate_all();
         return;
     }
     save_editor(true);
-    g().edit_mode = false;
+    end_edit_mode_animated();
     g().note_id = id.to_string();
     g().preview_scroll = 0;
+    g().preview_scroll_anim.snap(0.0);
     g().dirty = false;
     if push_history {
         if g().hist_pos < g().history.len() as i32 - 1 {
@@ -827,7 +1042,7 @@ unsafe fn select_folder(folder: &str, tag: &str) {
         return;
     }
     save_editor(true);
-    g().edit_mode = false;
+    end_edit_mode_animated();
     g().folder = if folder.is_empty() {
         "All Notes".to_string()
     } else {
@@ -836,12 +1051,14 @@ unsafe fn select_folder(folder: &str, tag: &str) {
     g().tag = tag.to_string();
     g().query.clear();
     g().list_scroll = 0;
+    g().list_scroll_anim.snap(0.0);
     g().loading = true;
     if !g().hwnd_search.is_null() {
         SetWindowTextW(g().hwnd_search, utf8_to_wide("").as_ptr());
     }
     g().loading = false;
     reload_data();
+    start_list_transition();
     ensure_selection_in_rows();
     load_editor_text();
     layout_children();
@@ -853,7 +1070,7 @@ unsafe fn create_new_note() {
         return;
     }
     save_editor(true);
-    g().edit_mode = false;
+    end_edit_mode_animated();
     let mut folder = "Notes".to_string();
     if !g().folder.is_empty()
         && g().folder != "All Notes"
@@ -875,8 +1092,10 @@ unsafe fn create_new_note() {
     }
     let n = engine().unwrap().create_note(&folder, "New Note", "# New Note\n\n");
     reload_data();
+    start_list_transition();
     g().note_id = n.id.clone();
     g().preview_scroll = 0;
+    g().preview_scroll_anim.snap(0.0);
     if g().hist_pos < g().history.len() as i32 - 1 {
         let newlen = (g().hist_pos + 1) as usize;
         g().history.truncate(newlen);
@@ -1101,6 +1320,7 @@ pub fn restore_active_note() {
         let id = g().note_id.clone();
         if engine().unwrap().restore_note_and_sync(&id) {
             reload_data();
+            start_list_transition();
             ensure_selection_in_rows();
             load_editor_text();
             layout_children();
@@ -1137,6 +1357,7 @@ pub fn purge_active_note() {
         engine().unwrap().delete_note_and_sync(&id, true);
         g().note_id.clear();
         reload_data();
+        start_list_transition();
         ensure_selection_in_rows();
         load_editor_text();
         layout_children();
@@ -1165,26 +1386,76 @@ unsafe fn hit_at(pt: POINT) -> i32 {
 }
 
 unsafe fn scroll_list_by(delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if !g().list_scroll_anim.active
+        && (g().list_scroll_anim.value - g().list_scroll as f32).abs() > 0.01
+    {
+        g().list_scroll_anim.snap(g().list_scroll as f32);
+    }
     let view = g().H - S(52) - S(66);
-    let maxs = max(0, g().list_content_h - view);
-    let ns = max(0, min(g().list_scroll + delta, maxs));
-    if ns != g().list_scroll {
-        g().list_scroll = ns;
-        if !g().hwnd.is_null() {
-            InvalidateRect(g().hwnd, std::ptr::null(), FALSE);
-        }
+    let maxs = max(0, g().list_content_h - view) as f32;
+    let now = now_ms();
+    if g().list_scroll_anim.nudge(
+        now,
+        delta as f32,
+        0.0,
+        maxs,
+        190.0,
+        Easing::EaseOutCubic,
+    ) {
+        ensure_anim_timer();
+        invalidate_main();
     }
 }
 
 unsafe fn scroll_sidebar_by(delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if !g().sidebar_scroll_anim.active
+        && (g().sidebar_scroll_anim.value - g().sidebar_scroll as f32).abs() > 0.01
+    {
+        g().sidebar_scroll_anim.snap(g().sidebar_scroll as f32);
+    }
     let view = g().H - S(52) - S(46);
-    let maxs = max(0, g().sidebar_content_h - view);
-    let ns = max(0, min(g().sidebar_scroll + delta, maxs));
-    if ns != g().sidebar_scroll {
-        g().sidebar_scroll = ns;
-        if !g().hwnd.is_null() {
-            InvalidateRect(g().hwnd, std::ptr::null(), FALSE);
-        }
+    let maxs = max(0, g().sidebar_content_h - view) as f32;
+    let now = now_ms();
+    if g().sidebar_scroll_anim.nudge(
+        now,
+        delta as f32,
+        0.0,
+        maxs,
+        190.0,
+        Easing::EaseOutCubic,
+    ) {
+        ensure_anim_timer();
+        invalidate_main();
+    }
+}
+
+pub(crate) unsafe fn scroll_preview_by(delta: i32) {
+    if delta == 0 {
+        return;
+    }
+    if !g().preview_scroll_anim.active
+        && (g().preview_scroll_anim.value - g().preview_scroll as f32).abs() > 0.01
+    {
+        g().preview_scroll_anim.snap(g().preview_scroll as f32);
+    }
+    let maxs = g().preview_max_scroll.max(0) as f32;
+    let now = now_ms();
+    if g().preview_scroll_anim.nudge(
+        now,
+        delta as f32,
+        0.0,
+        maxs,
+        190.0,
+        Easing::EaseOutCubic,
+    ) {
+        ensure_anim_timer();
+        invalidate_preview();
     }
 }
 
@@ -1208,21 +1479,21 @@ unsafe fn draw_toolbar(gr: &Graphics) {
         None => SyncStatus::default(),
     };
 
+    let now = now_ms();
     let buttons = g().buttons.clone();
     for b in &buttons {
         let rf = from_rect(b.rc);
         add_hit(HK_TOOL, b.id, 0, &rf);
-        let hov = g().hover_kind == HK_TOOL && g().hover_id == b.id;
-        let pressed = g().pressed_id == b.id;
+        let hov = hover_t(HK_TOOL, b.id, 0);
+        let pv = if g().pressed_anim_id == b.id {
+            g().pressed_anim.get(now)
+        } else {
+            0.0
+        };
 
         if b.id == T_COMPOSE {
-            let fill = if pressed {
-                gdi::argb(255, 236, 186, 44)
-            } else if hov {
-                col::COMPOSE_HOVER
-            } else {
-                col::COMPOSE
-            };
+            let mut fill = mix_color(col::COMPOSE, col::COMPOSE_HOVER, hov);
+            fill = mix_color(fill, gdi::argb(255, 236, 186, 44), pv);
             fill_round(gr, &rf, SF(9.0), fill);
             let ic = RectF::new(
                 rf.X + (rf.Width - SF(19.0)) * 0.5,
@@ -1234,12 +1505,14 @@ unsafe fn draw_toolbar(gr: &Graphics) {
             continue;
         }
 
-        if hov || pressed {
+        let bg_t = hov.max(pv);
+        if bg_t > 0.004 {
+            let c = mix_color(col::HOVER, col::SIDEBAR_SEL, pv);
             fill_round(
                 gr,
                 &rf,
                 SF(7.0),
-                if pressed { col::SIDEBAR_SEL } else { col::HOVER },
+                with_alpha(c, (bg_t * 255.0).round().clamp(0.0, 255.0) as u8),
             );
         }
 
@@ -1403,10 +1676,10 @@ unsafe fn is_side_item_selected(it: &SideItem) -> bool {
 }
 
 unsafe fn draw_sidebar(gr: &Graphics) {
-    if !g().sidebar_visible {
+    let w = g().sidebar_w;
+    if w <= 0 {
         return;
     }
-    let w = g().sidebar_w;
     let top = S(52);
     let footer_h = S(46);
     let bg = SolidBrush::new(col::SIDEBAR);
@@ -1427,8 +1700,63 @@ unsafe fn draw_sidebar(gr: &Graphics) {
         w as f32,
         (g().H - top - footer_h) as f32,
     ));
-    let mut y = top + S(12) - g().sidebar_scroll;
+    let now = now_ms();
     let side = g().side.clone();
+    let sel_idx = side
+        .iter()
+        .position(|it| it.r#type != 0 && is_side_item_selected(it));
+    let sel_key = sel_idx
+        .map(|i| format!("{}:{}", side[i].r#type, side[i].key))
+        .unwrap_or_default();
+    let y_start = top + S(12) - g().sidebar_scroll;
+    let sel_rc = sel_idx.map(|i| {
+        let yy = (y_start + i as i32 * S(30)) as f32;
+        RectF::new(
+            SF(10.0),
+            yy + S(1) as f32,
+            (w - S(20)).max(0) as f32,
+            S(28) as f32,
+        )
+    });
+    if g().side_sel_last != sel_key {
+        let had_prev = !g().side_sel_last.is_empty();
+        let old = g().side_sel_last_rc;
+        if let Some(rc) = sel_rc {
+            if had_prev && old.right > old.left && old.bottom > old.top {
+                g().side_sel_old = old;
+                g().side_sel_has_old = true;
+                g().side_sel_anim.start(now, 0.0, 1.0, 240.0, Easing::EaseOutCubic);
+                ensure_anim_timer();
+            } else {
+                g().side_sel_has_old = false;
+                g().side_sel_anim.snap(1.0);
+            }
+            g().side_sel_last_rc = to_rect(&rc);
+        } else {
+            g().side_sel_has_old = false;
+            g().side_sel_anim.snap(0.0);
+            g().side_sel_last_rc = zero_rect();
+        }
+        g().side_sel_last = sel_key;
+    } else if let Some(rc) = sel_rc {
+        g().side_sel_last_rc = to_rect(&rc);
+    }
+    if let Some(rc) = sel_rc {
+        let t = g().side_sel_anim.get(now).clamp(0.0, 1.0);
+        if g().side_sel_has_old {
+            let old = from_rect(g().side_sel_old);
+            let rr = crate::anim::lerp_rect(old, rc, t);
+            fill_round(gr, &rr, SF(7.0), col::SIDEBAR_SEL);
+        } else if t > 0.004 {
+            fill_round(
+                gr,
+                &rc,
+                SF(7.0),
+                with_alpha(col::SIDEBAR_SEL, (t * 255.0).round() as u8),
+            );
+        }
+    }
+    let mut y = y_start;
     for (i, it) in side.iter().enumerate() {
         let h = S(30);
         if it.r#type == 0 {
@@ -1457,11 +1785,14 @@ unsafe fn draw_sidebar(gr: &Graphics) {
             S(28) as f32,
         );
         let selected = is_side_item_selected(it);
-        let hov = g().hover_kind == HK_SIDE && g().hover_index == i as i32;
-        if selected {
-            fill_round(gr, &row, SF(7.0), col::SIDEBAR_SEL);
-        } else if hov {
-            fill_round(gr, &row, SF(7.0), col::SIDEBAR_HOVER);
+        let hov = hover_t(HK_SIDE, it.r#type, i as i32);
+        if !selected && hov > 0.004 {
+            fill_round(
+                gr,
+                &row,
+                SF(7.0),
+                with_alpha(col::SIDEBAR_HOVER, (hov * 255.0).round() as u8),
+            );
         }
 
         let mut ic = if it.r#type == 1 || it.r#type == 3 {
@@ -1524,15 +1855,20 @@ unsafe fn draw_sidebar(gr: &Graphics) {
     let fb = SolidBrush::new(col::SIDEBAR);
     gr.fill_rectangle(&fb, 0.0, fy as f32, w as f32, footer_h as f32);
     gr.draw_line(&hair, 0.0, fy as f32 + 0.5, w as f32, fy as f32 + 0.5);
-    let fhov = g().hover_kind == HK_NEWFOLDER;
+    let fhov = hover_t(HK_NEWFOLDER, 0, 0);
     let frow = RectF::new(
         SF(8.0),
         (fy + S(7)) as f32,
-        (w - S(16)) as f32,
+        (w - S(16)).max(0) as f32,
         S(32) as f32,
     );
-    if fhov {
-        fill_round(gr, &frow, SF(7.0), col::SIDEBAR_HOVER);
+    if fhov > 0.004 {
+        fill_round(
+            gr,
+            &frow,
+            SF(7.0),
+            with_alpha(col::SIDEBAR_HOVER, (fhov * 255.0).round() as u8),
+        );
     }
     draw_icon(
         gr,
@@ -1587,6 +1923,10 @@ unsafe fn draw_note_list(gr: &Graphics) {
     );
 
     // Header
+    let now = now_ms();
+    let lt = transition_progress(g().list_trans_start, g().list_trans_dur, now);
+    let slide_y = SF(10.0) * (1.0 - lt);
+    let slide_i = slide_y.round() as i32;
     let title = list_header_title();
     draw_text(
         gr,
@@ -1594,7 +1934,7 @@ unsafe fn draw_note_list(gr: &Graphics) {
         fonts().title20,
         &RectF::new(
             (list_x + S(18)) as f32,
-            top as f32,
+            top as f32 + slide_y,
             (list_w - S(62)) as f32,
             header_h as f32,
         ),
@@ -1605,16 +1945,21 @@ unsafe fn draw_note_list(gr: &Graphics) {
     );
     let sort_r = RectF::new(
         (list_x + list_w - S(42)) as f32,
-        (top + S(20)) as f32,
+        (top + S(20)) as f32 + slide_y,
         SF(24.0),
         SF(24.0),
     );
-    let shov = g().hover_kind == HK_SORT;
-    if shov {
-        fill_round(gr, &sort_r, SF(6.0), col::HOVER);
+    let shov = hover_t(HK_SORT, 0, 0);
+    if shov > 0.004 {
+        fill_round(
+            gr,
+            &sort_r,
+            SF(6.0),
+            with_alpha(col::HOVER, (shov * 255.0).round() as u8),
+        );
     }
     {
-        let sp = Pen::new(if shov { col::TEXT } else { col::TEXT2 }, SF(1.7));
+        let sp = Pen::new(mix_color(col::TEXT2, col::TEXT, shov), SF(1.7));
         sp.set_start_cap(gdi::LINE_CAP_ROUND);
         sp.set_end_cap(gdi::LINE_CAP_ROUND);
         let sx = sort_r.X + SF(5.0);
@@ -1643,8 +1988,69 @@ unsafe fn draw_note_list(gr: &Graphics) {
         list_w as f32,
         max(0, g().H - top - header_h) as f32,
     ));
-    let mut y = top + header_h - g().list_scroll;
     let rows = g().rows.clone();
+    let mut scan_y = (top + header_h - g().list_scroll + slide_i) as f32;
+    let mut sel_rc: Option<RectF> = None;
+    for r in rows.iter() {
+        if r.header {
+            scan_y += S(28) as f32;
+            continue;
+        }
+        if r.note.id == g().note_id {
+            sel_rc = Some(RectF::new(
+                (list_x + S(8)) as f32,
+                scan_y + S(3) as f32,
+                (list_w - S(16)).max(0) as f32,
+                S(68) as f32,
+            ));
+            break;
+        }
+        scan_y += S(74) as f32;
+    }
+    let sel_key = if sel_rc.is_some() {
+        g().note_id.clone()
+    } else {
+        String::new()
+    };
+    if g().list_sel_last != sel_key {
+        let had_prev = !g().list_sel_last.is_empty();
+        let old = g().list_sel_last_rc;
+        if let Some(rc) = sel_rc {
+            if had_prev && old.right > old.left && old.bottom > old.top {
+                g().list_sel_old = old;
+                g().list_sel_has_old = true;
+                g().list_sel_anim.start(now, 0.0, 1.0, 240.0, Easing::EaseOutCubic);
+                ensure_anim_timer();
+            } else {
+                g().list_sel_has_old = false;
+                g().list_sel_anim.snap(1.0);
+            }
+            g().list_sel_last_rc = to_rect(&rc);
+        } else {
+            g().list_sel_has_old = false;
+            g().list_sel_anim.snap(0.0);
+            g().list_sel_last_rc = zero_rect();
+        }
+        g().list_sel_last = sel_key;
+    } else if let Some(rc) = sel_rc {
+        g().list_sel_last_rc = to_rect(&rc);
+    }
+    if let Some(rc) = sel_rc {
+        let t = g().list_sel_anim.get(now).clamp(0.0, 1.0);
+        if g().list_sel_has_old {
+            let old = from_rect(g().list_sel_old);
+            let rr = crate::anim::lerp_rect(old, rc, t);
+            fill_round(gr, &rr, SF(9.0), col::SELECTION);
+        } else if t > 0.004 {
+            fill_round(
+                gr,
+                &rc,
+                SF(9.0),
+                with_alpha(col::SELECTION, (t * 255.0).round() as u8),
+            );
+        }
+    }
+    let mut y = top + header_h - g().list_scroll + slide_i;
     for (ri, row) in rows.iter().enumerate() {
         if row.header {
             let hh = S(28);
@@ -1690,11 +2096,14 @@ unsafe fn draw_note_list(gr: &Graphics) {
             S(68) as f32,
         );
         let selected = row.note.id == g().note_id;
-        let hov = g().hover_kind == HK_NOTE && g().hover_index == ri as i32;
-        if selected {
-            fill_round(gr, &rr, SF(9.0), col::SELECTION);
-        } else if hov {
-            fill_round(gr, &rr, SF(9.0), col::HOVER);
+        let hov = hover_t(HK_NOTE, 0, ri as i32);
+        if !selected && hov > 0.004 {
+            fill_round(
+                gr,
+                &rr,
+                SF(9.0),
+                with_alpha(col::HOVER, (hov * 255.0).round() as u8),
+            );
         }
 
         let tx = rr.X + SF(12.0);
@@ -1773,6 +2182,21 @@ unsafe fn draw_note_list(gr: &Graphics) {
             gdi::argb(80, 120, 120, 128),
         );
     }
+    if lt < 0.999 {
+        let ov = SolidBrush::new(col::rgba(
+            ((1.0 - lt) * 255.0).round().clamp(0.0, 255.0) as u8,
+            255,
+            255,
+            255,
+        ));
+        gr.fill_rectangle(
+            &ov,
+            list_x as f32,
+            top as f32,
+            list_w as f32,
+            (g().H - top) as f32,
+        );
+    }
 }
 
 unsafe fn paint_main(hdc: HDC) {
@@ -1806,6 +2230,24 @@ unsafe fn activate_tool(id: i32) {
     match id {
         T_SIDEBAR => {
             g().sidebar_visible = !g().sidebar_visible;
+            let now = now_ms();
+            let target = if g().sidebar_visible { 1.0 } else { 0.0 };
+            let from = g().sidebar_anim.get(now).clamp(0.0, 1.0);
+            if (from - target).abs() > 0.0001 {
+                g().sidebar_anim.start_keyframes(
+                    now,
+                    target,
+                    260.0,
+                    &[
+                        (0.0, from, Easing::Linear),
+                        (0.68, from + (target - from) * 0.90, Easing::EaseOutCubic),
+                        (1.0, target, Easing::EaseOutCubic),
+                    ],
+                );
+                ensure_anim_timer();
+            } else {
+                g().sidebar_anim.snap(target);
+            }
             compute_layout();
             invalidate_all();
         }
@@ -1899,16 +2341,19 @@ unsafe fn handle_menu_cmd(cmd: i32) {
         CMD_SORT_UPDATED => {
             g().sort_mode = 0;
             reload_data();
+            start_list_transition();
             invalidate_all();
         }
         CMD_SORT_CREATED => {
             g().sort_mode = 1;
             reload_data();
+            start_list_transition();
             invalidate_all();
         }
         CMD_SORT_TITLE => {
             g().sort_mode = 2;
             reload_data();
+            start_list_transition();
             invalidate_all();
         }
         CMD_EXPORT => export_note_markdown(),
@@ -1960,9 +2405,10 @@ unsafe fn delete_active_note() {
     }
     save_editor(true);
     if engine().unwrap().delete_note_and_sync(&id, false) {
-        g().edit_mode = false;
+        end_edit_mode_animated();
         g().note_id.clear();
         reload_data();
+        start_list_transition();
         ensure_selection_in_rows();
         load_editor_text();
         layout_children();
@@ -1978,6 +2424,7 @@ unsafe fn toggle_pin_active() {
     let id = g().note_id.clone();
     if engine().unwrap().toggle_pin_and_sync(&id) {
         reload_data();
+        start_list_transition();
         invalidate_all();
     }
 }
@@ -3577,7 +4024,6 @@ unsafe extern "system" fn MainWndProc(
                 hi,
                 std::ptr::null(),
             );
-
             g().loading = true;
             reload_data();
             if g().note_id.is_empty() {
@@ -3669,10 +4115,7 @@ unsafe extern "system" fn MainWndProc(
                 nidx = hit.index;
             }
             if nk != g().hover_kind || nid != g().hover_id || nidx != g().hover_index {
-                g().hover_kind = nk;
-                g().hover_id = nid;
-                g().hover_index = nidx;
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                set_hover_target(nk, nid, nidx);
             }
             SetCursor(LoadCursorW(
                 std::ptr::null_mut(),
@@ -3682,10 +4125,7 @@ unsafe extern "system" fn MainWndProc(
         }
         WM_MOUSELEAVE => {
             if g().hover_kind != HK_NONE {
-                g().hover_kind = HK_NONE;
-                g().hover_id = 0;
-                g().hover_index = -1;
-                InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                set_hover_target(HK_NONE, 0, -1);
             }
             0
         }
@@ -3724,6 +4164,10 @@ unsafe extern "system" fn MainWndProc(
             let h = g().hits[hi as usize];
             if h.kind == HK_TOOL {
                 g().pressed_id = h.id;
+                g().pressed_anim_id = h.id;
+                let now = now_ms();
+                g().pressed_anim.set_target(now, 1.0, 80.0, Easing::EaseOutCubic);
+                ensure_anim_timer();
                 InvalidateRect(hwnd, std::ptr::null(), FALSE);
                 activate_tool(h.id);
             } else if h.kind == HK_SIDE {
@@ -3753,6 +4197,7 @@ unsafe extern "system" fn MainWndProc(
                     if row.header && row.label == "Pinned" {
                         g().pinned_collapsed = !g().pinned_collapsed;
                         reload_data();
+                        start_list_transition();
                         invalidate_all();
                     }
                 }
@@ -3766,6 +4211,9 @@ unsafe extern "system" fn MainWndProc(
         WM_LBUTTONUP => {
             if g().pressed_id != 0 {
                 g().pressed_id = 0;
+                let now = now_ms();
+                g().pressed_anim.set_target(now, 0.0, 160.0, Easing::EaseOutCubic);
+                ensure_anim_timer();
                 InvalidateRect(hwnd, std::ptr::null(), FALSE);
             }
             0
@@ -3815,9 +4263,7 @@ unsafe extern "system" fn MainWndProc(
             } else if pt.x < g().editor_x {
                 scroll_list_by(-(delta / WHEEL_DELTA as i32) * S(72));
             } else if !g().edit_mode {
-                g().preview_scroll -= (delta / WHEEL_DELTA as i32) * S(72);
-                g().preview_scroll = max(0, min(g().preview_scroll, g().preview_max_scroll));
-                invalidate_preview();
+                scroll_preview_by(-(delta / WHEEL_DELTA as i32) * S(72));
             }
             0
         }
@@ -3840,10 +4286,12 @@ unsafe extern "system" fn MainWndProc(
                     return 0;
                 }
                 save_editor(true);
-                g().edit_mode = false;
+                end_edit_mode_animated();
                 g().query = q;
                 g().list_scroll = 0;
+                g().list_scroll_anim.snap(0.0);
                 reload_data();
+                start_list_transition();
                 ensure_selection_in_rows();
                 load_editor_text();
                 layout_children();
@@ -3866,6 +4314,133 @@ unsafe extern "system" fn MainWndProc(
                 refresh_status();
                 return 0;
             }
+            if wp == 3 {
+                let now = now_ms();
+                let mut any = false;
+                let mut invalidate_main_flag = false;
+                let mut invalidate_preview_flag = false;
+
+                if g().list_scroll_anim.active {
+                    let v = g().list_scroll_anim.get(now);
+                    let view = g().H - S(52) - S(66);
+                    let maxs = max(0, g().list_content_h - view);
+                    let iv = (v.round() as i32).max(0).min(maxs);
+                    if iv != g().list_scroll {
+                        g().list_scroll = iv;
+                        invalidate_main_flag = true;
+                    }
+                    if g().list_scroll_anim.active {
+                        any = true;
+                    }
+                }
+                if g().sidebar_scroll_anim.active {
+                    let v = g().sidebar_scroll_anim.get(now);
+                    let view = g().H - S(52) - S(46);
+                    let maxs = max(0, g().sidebar_content_h - view);
+                    let iv = (v.round() as i32).max(0).min(maxs);
+                    if iv != g().sidebar_scroll {
+                        g().sidebar_scroll = iv;
+                        invalidate_main_flag = true;
+                    }
+                    if g().sidebar_scroll_anim.active {
+                        any = true;
+                    }
+                }
+                if g().preview_scroll_anim.active {
+                    let v = g().preview_scroll_anim.get(now);
+                    let maxs = g().preview_max_scroll.max(0);
+                    let iv = (v.round() as i32).max(0).min(maxs);
+                    if iv != g().preview_scroll {
+                        g().preview_scroll = iv;
+                        invalidate_preview_flag = true;
+                    }
+                    if g().preview_scroll_anim.active {
+                        any = true;
+                    }
+                }
+
+                let mut hover_pending = g().hover_cur_anim.anim.active
+                    || g().hover_prev_anim.anim.active
+                    || g().pressed_anim.anim.active
+                    || g().side_sel_anim.anim.active
+                    || g().list_sel_anim.anim.active;
+                if hover_pending {
+                    g().hover_cur_anim.get(now);
+                    g().hover_prev_anim.get(now);
+                    g().pressed_anim.get(now);
+                    g().side_sel_anim.get(now);
+                    g().list_sel_anim.get(now);
+                    invalidate_main_flag = true;
+                    hover_pending = g().hover_cur_anim.anim.active
+                        || g().hover_prev_anim.anim.active
+                        || g().pressed_anim.anim.active
+                        || g().side_sel_anim.anim.active
+                        || g().list_sel_anim.anim.active;
+                    if hover_pending {
+                        any = true;
+                    }
+                }
+
+                if g().sidebar_anim.anim.active {
+                    g().sidebar_anim.get(now);
+                    compute_layout();
+                    invalidate_all();
+                    if g().sidebar_anim.anim.active {
+                        any = true;
+                    }
+                }
+
+                if g().edit_t.anim.active {
+                    g().edit_t.get(now);
+                    let still_active = g().edit_t.anim.active;
+                    layout_children();
+                    if still_active {
+                        any = true;
+                    } else {
+                        // Crossfade finished: repaint without the outgoing snapshot
+                        // and release the captured bitmap.
+                        g().trans_bmp = None;
+                        invalidate_preview_flag = true;
+                        if !g().hwnd_preview.is_null() {
+                            InvalidateRect(g().hwnd_preview, std::ptr::null(), FALSE);
+                        }
+                        if !g().hwnd_editor.is_null() {
+                            InvalidateRect(g().hwnd_editor, std::ptr::null(), FALSE);
+                        }
+                    }
+                }
+
+                if g().note_trans_start != 0 {
+                    let elapsed = now.saturating_sub(g().note_trans_start) as f32;
+                    if elapsed < g().note_trans_dur + 34.0 {
+                        invalidate_preview_flag = true;
+                        any = true;
+                    } else {
+                        g().note_trans_start = 0;
+                    }
+                }
+                if g().list_trans_start != 0 {
+                    let elapsed = now.saturating_sub(g().list_trans_start) as f32;
+                    if elapsed < g().list_trans_dur + 34.0 {
+                        invalidate_main_flag = true;
+                        any = true;
+                    } else {
+                        g().list_trans_start = 0;
+                    }
+                }
+
+                if invalidate_main_flag {
+                    InvalidateRect(hwnd, std::ptr::null(), FALSE);
+                }
+                if invalidate_preview_flag && !g().hwnd_preview.is_null() {
+                    InvalidateRect(g().hwnd_preview, std::ptr::null(), FALSE);
+                }
+                if !any {
+                    KillTimer(hwnd, 3);
+                    g().anim_timer_on = false;
+                }
+                return 0;
+            }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
         WM_APP_NOTIFY => {
@@ -3876,7 +4451,7 @@ unsafe extern "system" fn MainWndProc(
             reload_data();
             let editable = can_edit_active();
             if editing && !editable {
-                g().edit_mode = false;
+                end_edit_mode_animated();
                 load_editor_text();
                 layout_children();
                 invalidate_all();
@@ -3925,6 +4500,7 @@ unsafe extern "system" fn MainWndProc(
         WM_DESTROY => {
             KillTimer(hwnd, 1);
             KillTimer(hwnd, 2);
+            KillTimer(hwnd, 3);
             PostQuitMessage(0);
             0
         }

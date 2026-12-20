@@ -8,6 +8,7 @@ use coninote_core::{Block, BlockDocument, BlockType, InlineRun, MarkdownShortcut
 use windows_sys::Win32::Foundation::{
     GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     BitBlt, EndPaint, GetDC, InvalidateRect, ReleaseDC, SRCCOPY, ScreenToClient, SelectObject,
@@ -26,7 +27,8 @@ use windows_sys::Win32::UI::Input::Ime::{
     GCS_COMPSTR, GCS_RESULTSTR,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_BACK, VK_CONTROL, VK_DELETE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_BACK, VK_CONTROL, VK_DELETE,
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_PROCESSKEY,
     VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
@@ -37,9 +39,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     TPM_TOPALIGN, WHEEL_DELTA, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
     WM_ERASEBKGND, WM_GETDLGCODE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WM_TIMER,
 };
 
+const WM_MOUSELEAVE: u32 = 0x02A3;
+
+use crate::anim::{mix_color, Animated, Easing, SmoothScroll};
 use crate::gdi::{
     argb, font_height, Color, Font, Graphics, Image, Pen, RectF,
     SolidBrush, StringFormat, ALIGN_CENTER, ALIGN_FAR, ALIGN_NEAR, FONT_STYLE_REGULAR,
@@ -689,6 +695,10 @@ struct Editor {
     caret_visible: bool,
     focused: bool,
     hover_done: bool,
+    done_anim: Animated,
+    scroll_anim: SmoothScroll,
+    anim_timer_on: bool,
+    tracking_mouse: bool,
     drag_selecting: bool,
     dragging_scroll: bool,
     drag_scroll_off: i32,
@@ -731,6 +741,10 @@ impl Editor {
             caret_visible: true,
             focused: false,
             hover_done: false,
+            done_anim: Animated::new(0.0),
+            scroll_anim: SmoothScroll::new(0.0),
+            anim_timer_on: false,
+            tracking_mouse: false,
             drag_selecting: false,
             dragging_scroll: false,
             drag_scroll_off: 0,
@@ -2349,7 +2363,7 @@ fn scroll_geom(total_h: f32) -> ScrollGeom {
     sg
 }
 
-fn paint_editor(hwnd: HWND, hdc: HDC) {
+pub fn paint_editor(hwnd: HWND, hdc: HDC) {
     let mut rc = crate::ui::zero_rect();
     unsafe {
         GetClientRect(hwnd, &mut rc);
@@ -2389,15 +2403,12 @@ fn paint_editor(hwnd: HWND, hdc: HDC) {
         }
     }
     let done = RectF::new((w - S(16) - S(58)) as f32, SF(8.0), SF(58.0), SF(26.0));
+    let done_t = ed().done_anim.get(editor_now_ms()).clamp(0.0, 1.0);
     fill_round(
         &gr,
         &done,
         SF(8.0),
-        if ed().hover_done {
-            col::SEARCH_BG
-        } else {
-            col::SIDEBAR_SEL
-        },
+        mix_color(col::SIDEBAR_SEL, col::SEARCH_BG, done_t),
     );
     draw_text(&gr, "Done", fonts().semi13, &done, col::TEXT, 1, false, true);
 
@@ -2518,6 +2529,8 @@ fn paint_editor(hwnd: HWND, hdc: HDC) {
             argb(90, 120, 120, 128),
         );
     }
+    drop(gr);
+    unsafe { crate::blend_transition_snapshot(hdc, false, w, h); }
 }
 
 // ---------------------------------------------------------------------------
@@ -2531,6 +2544,70 @@ fn invalidate_editor() {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
     }
+}
+
+fn editor_now_ms() -> u64 {
+    unsafe { GetTickCount64() }
+}
+
+fn editor_ensure_anim_timer() {
+    if ed().anim_timer_on {
+        return;
+    }
+    let hwnd = g().hwnd_editor;
+    if !hwnd.is_null() {
+        unsafe {
+            SetTimer(hwnd, 3, 16, None);
+        }
+        ed().anim_timer_on = true;
+    }
+}
+
+fn editor_scroll_snap(y: i32) {
+    let e = ed();
+    e.scroll_y = y.max(0);
+    e.scroll_anim.snap(e.scroll_y as f32);
+}
+
+fn editor_scroll_to_target(target: f32) {
+    let ms = max_scroll().max(0) as f32;
+    let target = target.max(0.0).min(ms);
+    let now = editor_now_ms();
+    if ed().scroll_anim.scroll_to(now, target, 210.0, Easing::EaseOutCubic) {
+        editor_ensure_anim_timer();
+    } else if (ed().scroll_y as f32 - target).abs() > 0.5 {
+        ed().scroll_y = target.round() as i32;
+        invalidate_editor();
+    }
+}
+
+fn editor_scroll_by(delta: f32) {
+    if delta.abs() < 0.01 {
+        return;
+    }
+    let ms = max_scroll().max(0) as f32;
+    let now = editor_now_ms();
+    if !ed().scroll_anim.active
+        && (ed().scroll_anim.value - ed().scroll_y as f32).abs() > 0.01
+    {
+        ed().scroll_anim.snap(ed().scroll_y as f32);
+    }
+    if ed().scroll_anim.nudge(now, delta, 0.0, ms, 190.0, Easing::EaseOutCubic) {
+        editor_ensure_anim_timer();
+    }
+}
+
+fn editor_set_hover_done(hd: bool) {
+    if hd == ed().hover_done {
+        return;
+    }
+    ed().hover_done = hd;
+    let now = editor_now_ms();
+    let e = ed();
+    e.done_anim
+        .set_target(now, if hd { 1.0 } else { 0.0 }, 170.0, Easing::EaseOutCubic);
+    editor_ensure_anim_timer();
+    invalidate_editor();
 }
 
 fn done_rect() -> RectF {
@@ -2813,6 +2890,7 @@ fn ensure_caret_visible() {
             (scroll_y as f32 + delta).ceil() as i32
         };
         ed().scroll_y = ns.max(0).min(ms);
+        ed().scroll_anim.snap(ed().scroll_y as f32);
     }
     position_ime();
 }
@@ -2846,6 +2924,7 @@ fn focus_title_impl(select_all: bool) {
         e.comp_text.clear();
         e.title_width_key = -1;
         e.scroll_y = 0;
+        e.scroll_anim.snap(0.0);
     }
     ensure_caret_visible();
     invalidate_editor();
@@ -4630,8 +4709,7 @@ fn scroll_page(dir: i32) {
     let step = (view_h * 0.85) as i32;
     let ms = max_scroll();
     let ns = (ed().scroll_y + dir * step).max(0).min(ms);
-    ed().scroll_y = ns;
-    invalidate_editor();
+    editor_scroll_to_target(ns as f32);
 }
 
 fn handle_enter() {
@@ -5304,6 +5382,7 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
             if py as f32 >= scroll.thumb_y && py as f32 <= scroll.thumb_y + scroll.thumb_h {
                 ed().dragging_scroll = true;
                 ed().drag_scroll_off = py - scroll.thumb_y as i32;
+                editor_scroll_snap(ed().scroll_y);
                 unsafe {
                     SetCapture(hwnd);
                 }
@@ -5316,7 +5395,7 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
                 sy += (view_h * 0.9) as i32;
             }
             let ms = max_scroll();
-            ed().scroll_y = sy.max(0).min(ms);
+            editor_scroll_snap(sy.max(0).min(ms));
             invalidate_editor();
             return;
         }
@@ -5515,6 +5594,18 @@ fn editor_on_lbutton_dblclk(hwnd: HWND, px: i32, py: i32) {
 }
 
 fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
+    if !ed().tracking_mouse {
+        ed().tracking_mouse = true;
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: _hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            TrackMouseEvent(&mut tme);
+        }
+    }
     if ed().dragging_scroll {
         let win_w = ed().win_w;
         let win_h = ed().win_h;
@@ -5529,7 +5620,7 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
             let ty = (py - ed().drag_scroll_off) as f32 - scroll.track_y;
             let ratio = (ty / range).max(0.0).min(1.0);
             let view_h = win_h as f32 - content_top();
-            ed().scroll_y = (ratio * (total_h - view_h).max(0.0)) as i32;
+            editor_scroll_snap((ratio * (total_h - view_h).max(0.0)) as i32);
             invalidate_editor();
         }
         return;
@@ -5541,9 +5632,11 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
         let mut scrolled = false;
         if (py as f32) < top_clip_now + SF(24.0) && ed().scroll_y > 0 {
             ed().scroll_y = (ed().scroll_y - 36).max(0);
+            ed().scroll_anim.snap(ed().scroll_y as f32);
             scrolled = true;
         } else if py > win_h_now - 24 && ed().scroll_y < ms {
             ed().scroll_y = (ed().scroll_y + 36).min(ms);
+            ed().scroll_anim.snap(ed().scroll_y as f32);
             scrolled = true;
         }
         if scrolled {
@@ -5609,10 +5702,7 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
         && px as f32 <= dr.right()
         && py as f32 >= dr.Y
         && py as f32 <= dr.bottom();
-    if hd != ed().hover_done {
-        ed().hover_done = hd;
-        invalidate_editor();
-    }
+    editor_set_hover_done(hd);
 }
 
 fn editor_on_lbutton_up(hwnd: HWND) {
@@ -5632,10 +5722,7 @@ fn editor_on_mousewheel(delta: i32) {
         return;
     }
     let dy = -(delta as f32) * SF(72.0) / WHEEL_DELTA as f32;
-    let ns = ed().scroll_y + dy as i32;
-    let ms = max_scroll();
-    ed().scroll_y = ns.max(0).min(ms);
-    invalidate_editor();
+    editor_scroll_by(dy);
 }
 
 fn is_modifier_key(vk: usize) -> bool {
@@ -5926,6 +6013,7 @@ pub unsafe extern "system" fn BlockEditorWndProc(
         }
         WM_DESTROY => {
             KillTimer(hwnd, 2);
+            KillTimer(hwnd, 3);
             return 0;
         }
         WM_ERASEBKGND => {
@@ -5940,7 +6028,8 @@ pub unsafe extern "system" fn BlockEditorWndProc(
                 update_content_metrics(win_w);
             }
             let ms = max_scroll();
-            ed().scroll_y = ed().scroll_y.max(0).min(ms);
+            let clamped = ed().scroll_y.max(0).min(ms);
+            editor_scroll_snap(clamped);
             InvalidateRect(hwnd, std::ptr::null(), 0);
             return 0;
         }
@@ -5976,6 +6065,42 @@ pub unsafe extern "system" fn BlockEditorWndProc(
                         };
                         InvalidateRect(hwnd, &rc, 1);
                     }
+                }
+                return 0;
+            }
+            if wp == 3 {
+                let now = editor_now_ms();
+                let mut any = false;
+                let mut need_paint = false;
+                if ed().done_anim.anim.active {
+                    ed().done_anim.get(now);
+                    need_paint = true;
+                    if ed().done_anim.anim.active {
+                        any = true;
+                    }
+                }
+                if ed().scroll_anim.active {
+                    let v = ed().scroll_anim.get(now);
+                    let ms = max_scroll().max(0);
+                    let maxf = ms as f32;
+                    if ed().scroll_anim.target > maxf {
+                        ed().scroll_anim.target = maxf;
+                    }
+                    let iv = (v.round() as i32).max(0).min(ms);
+                    if iv != ed().scroll_y {
+                        ed().scroll_y = iv;
+                        need_paint = true;
+                    }
+                    if ed().scroll_anim.active {
+                        any = true;
+                    }
+                }
+                if need_paint {
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                if !any {
+                    KillTimer(hwnd, 3);
+                    ed().anim_timer_on = false;
                 }
                 return 0;
             }
@@ -6016,6 +6141,11 @@ pub unsafe extern "system" fn BlockEditorWndProc(
         }
         WM_MOUSEMOVE => {
             editor_on_mouse_move(hwnd, get_x_lparam(lp), get_y_lparam(lp));
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            ed().tracking_mouse = false;
+            editor_set_hover_done(false);
             return 0;
         }
         WM_MOUSEWHEEL => {
@@ -6097,11 +6227,13 @@ pub fn block_editor_open(body: &str, focus_title: bool, select_all_title: bool) 
         e.anchor = 0;
         e.caret = 0;
         e.scroll_y = 0;
+        e.scroll_anim.snap(0.0);
+        e.done_anim.snap(0.0);
+        e.hover_done = false;
         e.comp_text.clear();
         e.pending_high = 0;
         e.drag_selecting = false;
         e.dragging_scroll = false;
-        e.hover_done = false;
         e.title_width_key = -1;
         e.layouts = vec![BlockLayout::new(); e.doc.blocks.len()];
         e.layout_dir_id += 1;

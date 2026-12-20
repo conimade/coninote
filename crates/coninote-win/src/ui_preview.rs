@@ -2,6 +2,7 @@
 //! Preview pane painting and interaction (ported from windows/src/ui_preview.cpp).
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EndPaint,
     InvalidateRect, ScreenToClient, SelectObject, HDC, PAINTSTRUCT, SRCCOPY,
@@ -16,6 +17,7 @@ use crate::gdi::{
     FORMAT_FLAGS_MEASURE_TRAILING_SPACES, FORMAT_FLAGS_NO_WRAP, HOTKEY_PREFIX_NONE, LINE_CAP_ROUND,
     PIXEL_OFFSET_HALF, SMOOTHING_ANTIALIAS, TEXT_RENDERING_CLEARTYPE,
 };
+use crate::anim::transition_progress;
 use crate::ui::{col, fonts, g, zero_rect, PreviewHit, TitleBody, ICON_LOCK, ICON_NOTE};
 use crate::ui_common::{
     draw_icon, draw_text, fill_round, macos_timestamp, split_lines, split_note, stroke_round, text_w,
@@ -311,6 +313,14 @@ fn point_in_rect(pt: &POINT, rc: &RECT) -> bool {
     pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
 }
 
+fn draw_transition_overlay(gr: &Graphics, w: i32, h: i32, nt: f32) {
+    if nt < 0.999 {
+        let alpha = ((1.0 - nt) * 255.0).round().clamp(0.0, 255.0) as u8;
+        let ov = SolidBrush::new(col::rgba(alpha, 255, 255, 255));
+        gr.fill_rectangle(&ov, 0.0, 0.0, w as f32, h as f32);
+    }
+}
+
 pub fn paint_preview(hwnd: HWND, hdc: HDC) {
     let mut client = zero_rect();
     unsafe {
@@ -325,6 +335,9 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
     let white = SolidBrush::new(col::WHITE);
     gr.fill_rectangle(&white, 0.0, 0.0, w as f32, h as f32);
     g().preview_hits.clear();
+    let now = unsafe { GetTickCount64() };
+    let nt = transition_progress(g().note_trans_start, g().note_trans_dur, now);
+    let slide_y = SF(12.0) * (1.0 - nt);
 
     let note = {
         let st = g();
@@ -355,6 +368,9 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
                 true,
                 true,
             );
+            draw_transition_overlay(&gr, w, h, nt);
+            drop(gr);
+            unsafe { crate::blend_transition_snapshot(hdc, true, w, h); }
             return;
         }
     };
@@ -390,6 +406,10 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
         draw_text(&gr, "Unlock", fonts().semi13, &btn, col::WHITE, 1, false, true);
         let mut ph = PreviewHelper::new(&gr, w, h);
         ph.add_hit(4, 0, 0, &btn);
+        draw_transition_overlay(&gr, w, h, nt);
+        drop(ph);
+        drop(gr);
+        unsafe { crate::blend_transition_snapshot(hdc, true, w, h); }
         return;
     }
 
@@ -442,7 +462,8 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
     let clip_state = gr.save();
     gr.set_clip(&RectF::new(0.0, top, w as f32, h as f32 - top));
 
-    let mut y = top - g().preview_scroll as f32;
+    let base_y = top - g().preview_scroll as f32;
+    let mut y = base_y + slide_y;
 
     // centered macOS date header
     draw_text(
@@ -963,11 +984,18 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
         }
     }
 
-    let content_h = y - (top - g().preview_scroll as f32) + SF(34.0);
+    let content_h = y - slide_y - base_y + SF(34.0);
     g().preview_content_h = content_h as i32;
     let view_h = h - top as i32;
     g().preview_max_scroll = std::cmp::max(0, g().preview_content_h - view_h);
-    g().preview_scroll = std::cmp::max(0, std::cmp::min(g().preview_scroll, g().preview_max_scroll));
+    let maxs = g().preview_max_scroll;
+    g().preview_scroll = std::cmp::max(0, std::cmp::min(g().preview_scroll, maxs));
+    if g().preview_scroll_anim.target > maxs as f32 {
+        g().preview_scroll_anim.target = maxs as f32;
+        if g().preview_scroll_anim.value > maxs as f32 {
+            g().preview_scroll_anim.value = maxs as f32;
+        }
+    }
 
     gr.restore(clip_state);
 
@@ -1010,6 +1038,9 @@ pub fn paint_preview(hwnd: HWND, hdc: HDC) {
             col::rgba(80, 120, 120, 128),
         );
     }
+    draw_transition_overlay(&gr, w, h, nt);
+    drop(gr);
+    unsafe { crate::blend_transition_snapshot(hdc, true, w, h); }
 }
 
 pub unsafe extern "system" fn PreviewWndProc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1082,13 +1113,8 @@ pub unsafe extern "system" fn PreviewWndProc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) & 0xFFFF) as u16 as i16 as i32;
-            {
-                let s = g();
-                s.preview_scroll -= (delta / WHEEL_DELTA) * S(72);
-                s.preview_scroll = std::cmp::max(0, std::cmp::min(s.preview_scroll, s.preview_max_scroll));
-            }
             unsafe {
-                InvalidateRect(hwnd, std::ptr::null(), 0);
+                crate::scroll_preview_by(-(delta / WHEEL_DELTA) * S(72));
             }
             return 0;
         }

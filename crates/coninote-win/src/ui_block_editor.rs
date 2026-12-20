@@ -1323,6 +1323,9 @@ fn content_height(gr: &Graphics) -> f32 {
     let mut total = ed().title_height;
     let n = ed().doc.blocks.len();
     for i in 0..n {
+        // Estimates diverge from real wrapped heights; lay every block out so
+        // painting, scrolling, hit-testing and the caret agree on positions.
+        ensure_layout(i, gr);
         total += peek_height(i);
     }
     total + SF(48.0)
@@ -2633,6 +2636,9 @@ fn caret_screen_rect() -> CaretGeom {
     }
     let mut y_top = base_y + ed().title_height;
     for i in 0..cur {
+        // Structural edits invalidate every layout; measure predecessors
+        // instead of trusting estimates or the caret/scroll will jump.
+        ensure_layout(i, sg);
         y_top += peek_height(i);
     }
     ensure_layout(cur, sg);
@@ -3004,6 +3010,7 @@ fn hit_test(px: i32, py: i32) -> EditorHit {
     let mut y = title_height;
     let nb = ed().doc.blocks.len();
     for i in 0..nb {
+        ensure_layout(i, sg);
         let est = peek_height(i);
         if cy >= y && cy < y + est {
             ensure_layout(i, sg);
@@ -4260,6 +4267,7 @@ fn active_layout() -> ActiveLayout {
     }
     let mut y_top = content_top() - ed().scroll_y as f32 + ed().title_height;
     for i in 0..cur {
+        ensure_layout(i, sg);
         y_top += peek_height(i);
     }
     ensure_layout(cur, sg);
@@ -5216,6 +5224,7 @@ fn block_top_window_y(idx: usize) -> f32 {
     let mut y = content_top() - ed().scroll_y as f32 + ed().title_height;
     let n = ed().doc.blocks.len();
     for i in 0..idx.min(n) {
+        ensure_layout(i, sg);
         y += peek_height(i);
     }
     y

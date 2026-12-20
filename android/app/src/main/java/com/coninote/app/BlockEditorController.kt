@@ -1,24 +1,37 @@
 package com.coninote.app
 
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
+import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextWatcher
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.max
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -68,6 +81,10 @@ internal class BlockEditorController(
         var onAfterCommit: ((EditText) -> Unit)? = null
     }
 
+    private data class DocPoint(val block: Int, val pos: Int)
+    private data class SelHandlePos(val x: Float, val y: Float)
+    private enum class SelectDrag { NONE, WORD, HANDLE }
+
     private val density = activity.resources.displayMetrics.density
     private fun dp(v: Int): Int = (v * density + 0.5f).toInt()
 
@@ -79,6 +96,25 @@ internal class BlockEditorController(
     private var slashPopup: PopupMenu? = null
     private var slashTargetIndex: Int = -1
 
+    // In-editor cross-block selection state.
+    private var selStart: DocPoint? = null
+    private var selEnd: DocPoint? = null
+    private var wordStart: DocPoint? = null
+    private var wordEnd: DocPoint? = null
+    private var dragAnchor: DocPoint? = null
+    private var dragMode = SelectDrag.NONE
+    private var lastTouchDown = false
+    private var downX = 0f
+    private var downY = 0f
+    private var lastTouchX = 0f
+    private var lastTouchY = 0f
+    private var autoScrollDir = 0
+    private var autoScrollPosted = false
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val touchSlop = ViewConfiguration.get(activity).scaledTouchSlop
+    private val handleRadius = dp(6).toFloat()
+    private val selColor = Color.parseColor("#33007AFF")
+
     private val adapter = BlockAdapter()
     val recycler: RecyclerView = RecyclerView(activity).apply {
         layoutManager = LinearLayoutManager(activity)
@@ -89,7 +125,16 @@ internal class BlockEditorController(
         itemAnimator = null
         overScrollMode = View.OVER_SCROLL_ALWAYS
     }
-    val view: View get() = recycler
+    private val selectionOverlay = SelectionOverlayView(activity)
+    private val selectionBar: LinearLayout = buildSelectionBar()
+    private val selectionContainer: FrameLayout = FrameLayout(activity).apply {
+        addView(recycler, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        addView(selectionOverlay, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        addView(selectionBar, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT).apply {
+            gravity = Gravity.TOP or Gravity.START
+        })
+    }
+    val view: View get() = selectionContainer
 
     private fun toast(msg: String) {
         Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
@@ -112,7 +157,781 @@ internal class BlockEditorController(
         }
     }
 
+    // ------------------------------------------------------------------
+    // In-editor document selection (long press + drag across blocks)
+    // ------------------------------------------------------------------
+
+    private fun buildSelectionBar(): LinearLayout {
+        val bar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = roundedBg(Color.parseColor("#E61C1C1E"), 20f)
+            elevation = dp(6).toFloat()
+            setPadding(dp(4), 0, dp(4), 0)
+            visibility = View.GONE
+            isClickable = true
+        }
+        fun addBtn(label: String, action: () -> Unit) {
+            val tv = TextView(activity).apply {
+                text = label
+                textSize = 14f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(9), dp(14), dp(9))
+                isClickable = true
+                setOnClickListener { action() }
+            }
+            bar.addView(tv)
+        }
+        addBtn("Copy") { copySelectionToClipboard() }
+        addBtn("Select All") { selectAllText() }
+        addBtn("Done") { clearSelection() }
+        return bar
+    }
+
+    private val selectionTouchListener = object : RecyclerView.OnItemTouchListener {
+        override fun onInterceptTouchEvent(rv: RecyclerView, e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x
+                    downY = e.y
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    if (hasSelection()) {
+                        val ds = handleHitDistance(e.x, e.y, true)
+                        val de = handleHitDistance(e.x, e.y, false)
+                        val radius = dp(30).toFloat()
+                        if (ds <= radius || de <= radius) {
+                            val startCloser = ds <= de
+                            dragAnchor = if (startCloser) selEnd else selStart
+                            if (dragAnchor != null) {
+                                dragMode = SelectDrag.HANDLE
+                                lastTouchDown = false
+                                return true
+                            }
+                        }
+                        clearSelection()
+                    }
+                    lastTouchDown = true
+                    scheduleFallbackLongPress()
+                    return false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    if (dragMode != SelectDrag.NONE) return true
+                    if (lastTouchDown && hypot((e.x - downX).toDouble(), (e.y - downY).toDouble()) > touchSlop) {
+                        cancelFallbackLongPress()
+                    }
+                    return false
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    cancelFallbackLongPress()
+                    lastTouchDown = false
+                    if (dragMode != SelectDrag.NONE) return true
+                    return false
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    cancelFallbackLongPress()
+                    lastTouchDown = false
+                    return dragMode != SelectDrag.NONE
+                }
+            }
+            return false
+        }
+
+        override fun onTouchEvent(rv: RecyclerView, e: MotionEvent) {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    if (dragMode == SelectDrag.NONE) {
+                        downX = e.x
+                        downY = e.y
+                        lastTouchDown = true
+                    }
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    if (dragMode != SelectDrag.NONE) updateDrag(e.x, e.y)
+                }
+                MotionEvent.ACTION_UP -> {
+                    lastTouchX = e.x
+                    lastTouchY = e.y
+                    cancelFallbackLongPress()
+                    if (dragMode != SelectDrag.NONE) {
+                        updateDrag(e.x, e.y)
+                        finishDrag()
+                    }
+                    lastTouchDown = false
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    cancelFallbackLongPress()
+                    lastTouchDown = false
+                    if (dragMode != SelectDrag.NONE) finishDrag()
+                }
+            }
+        }
+
+        override fun onRequestDisallowInterceptTouchEvent(disallowIntercept: Boolean) {}
+    }
+
+    init {
+        recycler.addOnItemTouchListener(selectionTouchListener)
+    }
+
+    private val autoScrollRunnable = object : Runnable {
+        override fun run() {
+            autoScrollPosted = false
+            if (dragMode == SelectDrag.NONE || autoScrollDir == 0) return
+            recycler.scrollBy(0, autoScrollDir * dp(14))
+            if (dragMode != SelectDrag.NONE) updateDrag(lastTouchX, lastTouchY)
+        }
+    }
+
+    // Fallback long press for areas without an enabled EditText (dividers, table
+    // borders, and read-only notes in Recently Deleted).
+    private val fallbackLongPressRunnable = object : Runnable {
+        override fun run() {
+            if (dragMode != SelectDrag.NONE || !lastTouchDown) return
+            lastTouchDown = false
+            if (touchOnEditableImage(downX, downY)) return
+            startSelectionAt(downX, downY)
+        }
+    }
+
+    private fun scheduleFallbackLongPress() {
+        mainHandler.removeCallbacks(fallbackLongPressRunnable)
+        mainHandler.postDelayed(fallbackLongPressRunnable, ViewConfiguration.getLongPressTimeout().toLong() + 60L)
+    }
+
+    private fun cancelFallbackLongPress() {
+        mainHandler.removeCallbacks(fallbackLongPressRunnable)
+    }
+
+    private fun touchOnEditableImage(x: Float, y: Float): Boolean {
+        if (readOnly) return false
+        for (i in 0 until recycler.childCount) {
+            val c = recycler.getChildAt(i)
+            if (y < c.top || y > c.bottom) continue
+            val holder = recycler.getChildViewHolder(c)
+            if (holder is ImageHolder) {
+                val loc = IntArray(2)
+                getViewLocInRecycler(holder.imageView, loc)
+                return y >= loc[1] && y <= loc[1] + holder.imageView.height
+            }
+        }
+        return false
+    }
+
+    private fun updateAutoScroll(x: Float, y: Float) {
+        if (dragMode == SelectDrag.NONE) {
+            autoScrollDir = 0
+            return
+        }
+        val top = dp(48).toFloat()
+        val bottom = (recycler.height - dp(48)).toFloat()
+        val dir = when {
+            y < top && recycler.canScrollVertically(-1) -> -1
+            y > bottom && recycler.canScrollVertically(1) -> 1
+            else -> 0
+        }
+        autoScrollDir = dir
+        if (dir != 0) {
+            if (!autoScrollPosted) {
+                autoScrollPosted = true
+                mainHandler.postDelayed(autoScrollRunnable, 16)
+            }
+        } else {
+            autoScrollPosted = false
+            mainHandler.removeCallbacks(autoScrollRunnable)
+        }
+    }
+
+    private fun cancelAutoScroll() {
+        autoScrollDir = 0
+        autoScrollPosted = false
+        mainHandler.removeCallbacks(autoScrollRunnable)
+    }
+
+    private fun hasSelection(): Boolean {
+        val s = selStart ?: return false
+        val e = selEnd ?: return false
+        return cmpDoc(s, e) < 0
+    }
+
+    fun clearSelectionIfAny(): Boolean {
+        if (selStart == null && selEnd == null && dragMode == SelectDrag.NONE) return false
+        clearSelection()
+        return true
+    }
+
+    private fun clearSelection() {
+        cancelAutoScroll()
+        cancelFallbackLongPress()
+        dragMode = SelectDrag.NONE
+        dragAnchor = null
+        wordStart = null
+        wordEnd = null
+        selStart = null
+        selEnd = null
+        lastTouchDown = false
+        selectionBar.visibility = View.GONE
+        selectionOverlay.invalidate()
+        applySelectionToVisible()
+    }
+
+    private fun copySelectionToClipboard() {
+        val text = selectedText()
+        if (text.isEmpty()) {
+            toast("Select some text first")
+            return
+        }
+        val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm == null) {
+            toast("Clipboard unavailable")
+            return
+        }
+        cm.setPrimaryClip(ClipData.newPlainText("coninote", text))
+        toast("Copied to clipboard")
+        clearSelection()
+    }
+
+    fun selectAllText() {
+        val last = blocks.indices.lastOrNull { blockLength(it) > 0 }
+        val hasTitle = title.isNotEmpty()
+        if (!hasTitle && last == null) {
+            toast("Nothing to copy")
+            return
+        }
+        clearNativeFocusForSelection()
+        wordStart = null
+        wordEnd = null
+        dragAnchor = null
+        val s: DocPoint
+        val e: DocPoint
+        if (hasTitle) {
+            s = DocPoint(-1, 0)
+            e = if (last != null) DocPoint(last, blockLength(last)) else DocPoint(-1, title.length)
+        } else {
+            s = DocPoint(0, 0)
+            e = DocPoint(last!!, blockLength(last))
+        }
+        val (ns, ne) = normalizeSelection(s, e)
+        selStart = ns
+        selEnd = ne
+        dragMode = SelectDrag.NONE
+        updateSelectionVisuals()
+    }
+
+    private fun wireLongPress(edit: EditText) {
+        val be = edit as? BlockEditText ?: return
+        be.onLongPress = {
+            if (readOnly || dragMode != SelectDrag.NONE || hasSelection() || !lastTouchDown) {
+                false
+            } else {
+                cancelFallbackLongPress()
+                lastTouchDown = false
+                startSelectionAt(downX, downY)
+                true
+            }
+        }
+    }
+
+    private fun clearNativeFocusForSelection() {
+        try {
+            val imm = activity.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(recycler.windowToken, 0)
+        } catch (_: Throwable) {
+        }
+        val cur = activity.currentFocus
+        if (cur != null) {
+            if (cur is EditText) {
+                try {
+                    val n = cur.text?.length ?: 0
+                    val p = cur.selectionEnd.coerceIn(0, n)
+                    cur.setSelection(p)
+                } catch (_: Throwable) {
+                }
+            }
+            cur.clearFocus()
+        }
+    }
+
+    private fun startSelectionAt(x: Float, y: Float) {
+        cancelAutoScroll()
+        val pt = hitTestPoint(x, y)
+        clearNativeFocusForSelection()
+        dragAnchor = null
+        if (pt.block >= 0 && isAtomicBlock(pt.block)) {
+            val a = DocPoint(pt.block, 0)
+            val b = DocPoint(pt.block, blockLength(pt.block))
+            wordStart = a
+            wordEnd = b
+            val (ns, ne) = normalizeSelection(a, b)
+            selStart = ns
+            selEnd = ne
+        } else {
+            val text = selectableText(pt.block)
+            val (ws, we) = wordBounds(text, pt.pos)
+            val a = DocPoint(pt.block, ws)
+            val b = DocPoint(pt.block, we)
+            wordStart = a
+            wordEnd = b
+            val (ns, ne) = normalizeSelection(a, b)
+            selStart = ns
+            selEnd = ne
+        }
+        dragMode = SelectDrag.WORD
+        updateSelectionVisuals()
+        try {
+            recycler.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun wordBounds(text: String, offset: Int): Pair<Int, Int> {
+        if (text.isEmpty()) return 0 to 0
+        var i = offset.coerceIn(0, text.length - 1)
+        fun isWordChar(c: Char): Boolean {
+            if (c.isWhitespace() || c == '\n' || c == '\r') return false
+            return Character.isLetterOrDigit(c) || c == '_' || c == '\'' || c == '-'
+        }
+        if (!isWordChar(text[i])) return i to (i + 1)
+        var s = i
+        var e = i + 1
+        while (s > 0 && isWordChar(text[s - 1])) s--
+        while (e < text.length && isWordChar(text[e])) e++
+        return s to e
+    }
+
+    private fun cmpDoc(a: DocPoint, b: DocPoint): Int {
+        if (a.block != b.block) return a.block.compareTo(b.block)
+        return a.pos.compareTo(b.pos)
+    }
+
+    private fun clampDocPoint(p: DocPoint): DocPoint {
+        val len = blockLength(p.block)
+        return DocPoint(p.block, p.pos.coerceIn(0, len))
+    }
+
+    private fun normalizeSelection(a: DocPoint, b: DocPoint): Pair<DocPoint, DocPoint> {
+        val lo = clampDocPoint(if (cmpDoc(a, b) <= 0) a else b)
+        val hi = clampDocPoint(if (cmpDoc(a, b) <= 0) b else a)
+        val s = if (lo.block >= 0 && isAtomicBlock(lo.block)) DocPoint(lo.block, 0) else lo
+        val e = if (hi.block >= 0 && isAtomicBlock(hi.block)) DocPoint(hi.block, blockLength(hi.block)) else hi
+        return s to e
+    }
+
+    private fun isAtomicBlock(idx: Int): Boolean {
+        val b = blocks.getOrNull(idx) ?: return false
+        return b.type == "divider" || b.type == "table"
+    }
+
+    private fun blockLength(block: Int): Int = selectableText(block).length
+
+    private fun tablePlainText(b: BlockData): String {
+        val lines = ArrayList<String>()
+        if (b.headers.isNotEmpty()) lines.add(b.headers.joinToString(" | ") { BlockMarkdown.plainInline(it) })
+        for (row in b.rows) lines.add(row.joinToString(" | ") { BlockMarkdown.plainInline(it) })
+        return lines.joinToString("\r\n")
+    }
+
+    private fun selectableText(block: Int): String {
+        if (block < 0) return title
+        val b = blocks.getOrNull(block) ?: return ""
+        return when (b.type) {
+            "code", "math", "image" -> b.text
+            "divider" -> "---"
+            "table" -> tablePlainText(b)
+            else -> BlockMarkdown.buildEditable(b.text).toString()
+        }
+    }
+
+    private fun selectedText(): String {
+        val s = selStart ?: return ""
+        val e = selEnd ?: return ""
+        if (cmpDoc(s, e) >= 0) return ""
+        val out = StringBuilder()
+        var prevBlock: Int? = null
+        val startB = s.block.coerceAtLeast(-1)
+        val endB = e.block
+        for (bi in startB..endB) {
+            if (bi >= blocks.size) break
+            if (bi < 0 && title.isEmpty()) continue
+            val len = blockLength(bi)
+            val full = if (bi < 0) true else {
+                val noStartCut = bi != s.block || s.pos <= 0
+                val noEndCut = bi != e.block || e.pos >= len
+                noStartCut && noEndCut
+            }
+            val from = if (bi == s.block) s.pos.coerceIn(0, len) else 0
+            val to = if (bi == e.block) e.pos.coerceIn(from, len) else len
+            val piece = blockCopyText(bi, full, from, to)
+            if (bi < 0 && piece.isEmpty()) continue
+            if (prevBlock != null) {
+                if (prevBlock == -1 && bi == 0) out.append("\r\n\r\n") else out.append("\r\n")
+            }
+            out.append(piece)
+            prevBlock = bi
+        }
+        return out.toString()
+    }
+
+    private fun blockCopyText(block: Int, full: Boolean, from: Int, to: Int): String {
+        if (block < 0) {
+            val t = title
+            val a = from.coerceIn(0, t.length)
+            val z = to.coerceIn(a, t.length)
+            return if (full) t else t.substring(a, z)
+        }
+        val b = blocks.getOrNull(block) ?: return ""
+        if (b.type == "image" && full) {
+            val caption = BlockMarkdown.buildEditable(b.text).toString()
+            return "[image] " + (if (b.text.trim().isEmpty()) b.src else caption)
+        }
+        val t = when (b.type) {
+            "code", "math", "image" -> b.text
+            "divider" -> "---"
+            "table" -> tablePlainText(b)
+            else -> BlockMarkdown.buildEditable(b.text).toString()
+        }
+        val a = from.coerceIn(0, t.length)
+        val z = to.coerceIn(a, t.length)
+        return t.substring(a, z)
+    }
+
+    private fun getViewLocInRecycler(v: View, out: IntArray) {
+        val r = IntArray(2)
+        val l = IntArray(2)
+        recycler.getLocationInWindow(r)
+        v.getLocationInWindow(l)
+        out[0] = l[0] - r[0]
+        out[1] = l[1] - r[1]
+    }
+
+    private fun editOffsetAt(edit: TextView, x: Float, y: Float): Int {
+        val text = edit.text?.toString() ?: ""
+        if (text.isEmpty()) return 0
+        val loc = IntArray(2)
+        getViewLocInRecycler(edit, loc)
+        val lx = x - loc[0]
+        val ly = y - loc[1]
+        val layout = edit.layout
+        if (layout == null) return if (lx < edit.width / 2f) 0 else text.length
+        val xl = lx - edit.totalPaddingLeft + edit.scrollX
+        val maxY = max(0f, layout.height - 1f)
+        val yl = (ly - edit.totalPaddingTop + edit.scrollY).coerceIn(0f, maxY)
+        val line = layout.getLineForVertical(yl.toInt())
+        val off = layout.getOffsetForHorizontal(line, xl)
+        return off.coerceIn(0, text.length)
+    }
+
+    private fun hitTestPoint(x: Float, y: Float): DocPoint {
+        if (blocks.isEmpty()) return DocPoint(-1, 0)
+        val cx = x.coerceIn(0f, recycler.width.coerceAtLeast(1).toFloat())
+        var bestChild: View? = null
+        var bestDist = Float.MAX_VALUE
+        var bestAbove = false
+        for (i in 0 until recycler.childCount) {
+            val c = recycler.getChildAt(i)
+            if (c.height <= 0) continue
+            if (y >= c.top && y <= c.bottom) {
+                bestChild = c
+                bestDist = 0f
+                bestAbove = false
+                break
+            }
+            val d = if (y < c.top) (c.top - y).toFloat() else (y - c.bottom).toFloat()
+            if (d < bestDist) {
+                bestDist = d
+                bestChild = c
+                bestAbove = y < c.top
+            }
+        }
+        val child = bestChild ?: return DocPoint(-1, 0)
+        val adapterPos = recycler.getChildAdapterPosition(child)
+        if (adapterPos == RecyclerView.NO_POSITION) return DocPoint(-1, 0)
+        val holder = recycler.getChildViewHolder(child)
+        val hy = if (bestDist > 0f) {
+            if (bestAbove) child.top.toFloat() else child.bottom.toFloat()
+        } else y
+        return when (holder) {
+            is HeaderHolder -> DocPoint(-1, editOffsetAt(holder.titleEdit, cx, hy))
+            is TextViewHolder -> DocPoint(holder.blockIndex, editOffsetAt(holder.edit, cx, hy))
+            is CodeMathHolder -> DocPoint(holder.blockIndex, editOffsetAt(holder.edit, cx, hy))
+            is ImageHolder -> {
+                val loc = IntArray(2)
+                getViewLocInRecycler(holder.caption, loc)
+                if (hy < loc[1] - dp(2)) DocPoint(holder.blockIndex, 0)
+                else DocPoint(holder.blockIndex, editOffsetAt(holder.caption, cx, hy))
+            }
+            is DividerHolder -> DocPoint(holder.blockIndex, 0)
+            is TableHolder -> DocPoint(holder.blockIndex, 0)
+            else -> DocPoint(max(0, adapterPos - 1), 0)
+        }
+    }
+
+    private fun updateDrag(x: Float, y: Float) {
+        updateAutoScroll(x, y)
+        val hit = hitTestPoint(x, y)
+        when (dragMode) {
+            SelectDrag.WORD -> {
+                val ws = wordStart ?: hit
+                val we = wordEnd ?: hit
+                val (s, e) = when {
+                    cmpDoc(hit, we) > 0 -> normalizeSelection(ws, hit)
+                    cmpDoc(hit, ws) < 0 -> normalizeSelection(hit, we)
+                    else -> normalizeSelection(ws, we)
+                }
+                selStart = s
+                selEnd = e
+                updateSelectionVisuals()
+            }
+            SelectDrag.HANDLE -> {
+                val anchor = dragAnchor
+                val (s, e) = if (anchor == null) {
+                    hit to hit
+                } else {
+                    normalizeSelection(anchor, hit)
+                }
+                selStart = s
+                selEnd = e
+                updateSelectionVisuals()
+            }
+            else -> {}
+        }
+    }
+
+    private fun finishDrag() {
+        cancelAutoScroll()
+        dragMode = SelectDrag.NONE
+        dragAnchor = null
+        wordStart = null
+        wordEnd = null
+        if (!hasSelection()) {
+            clearSelection()
+            return
+        }
+        updateSelectionVisuals()
+    }
+
+    private fun updateSelectionVisuals() {
+        applySelectionToVisible()
+        selectionOverlay.invalidate()
+        val show = hasSelection()
+        selectionBar.visibility = if (show) View.VISIBLE else View.GONE
+        if (show) positionSelectionBar()
+    }
+
+    private fun positionSelectionBar() {
+        if (selectionBar.visibility != View.VISIBLE) return
+        val w = recycler.width
+        val h = recycler.height
+        if (w <= 0 || h <= 0) return
+        val unspecified = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        selectionBar.measure(unspecified, unspecified)
+        val bw = selectionBar.measuredWidth
+        val bh = selectionBar.measuredHeight
+        if (bw <= 0 || bh <= 0) return
+        val sp = handlePosition(true)
+        val ep = handlePosition(false)
+        var x = (sp?.x ?: (w / 2f)) - bw / 2f
+        var y = (sp?.y ?: (h / 2f)) - bh - dp(28)
+        if (y < dp(6)) {
+            y = (ep?.y ?: y) + dp(30)
+        }
+        x = x.coerceIn(dp(6).toFloat(), max(dp(6).toFloat(), w - bw - dp(6).toFloat()))
+        y = y.coerceIn(dp(6).toFloat(), max(dp(6).toFloat(), h - bh - dp(6).toFloat()))
+        val lp = selectionBar.layoutParams as? FrameLayout.LayoutParams ?: return
+        lp.leftMargin = x.toInt()
+        lp.topMargin = y.toInt()
+        lp.gravity = Gravity.TOP or Gravity.START
+        selectionBar.layoutParams = lp
+    }
+
+    private fun applySelectionToVisible() {
+        if (recycler.childCount == 0) return
+        for (i in 0 until recycler.childCount) {
+            val child = recycler.getChildAt(i)
+            val holder = recycler.getChildViewHolder(child)
+            applySelectionToHolder(holder)
+        }
+    }
+
+    private fun applySelectionToHolder(holder: RecyclerView.ViewHolder) {
+        when (holder) {
+            is HeaderHolder -> {
+                val len = holder.titleEdit.text?.length ?: 0
+                val r = blockHighlightRange(-1, len)
+                setEditHighlight(holder.titleEdit, r?.first ?: 0, r?.second ?: 0)
+            }
+            is TextViewHolder -> {
+                val len = holder.edit.text?.length ?: 0
+                val r = blockHighlightRange(holder.blockIndex, len)
+                setEditHighlight(holder.edit, r?.first ?: 0, r?.second ?: 0)
+            }
+            is CodeMathHolder -> {
+                val len = holder.edit.text?.length ?: 0
+                val r = blockHighlightRange(holder.blockIndex, len)
+                setEditHighlight(holder.edit, r?.first ?: 0, r?.second ?: 0)
+            }
+            is ImageHolder -> {
+                val len = holder.caption.text?.length ?: 0
+                val r = blockHighlightRange(holder.blockIndex, len)
+                setEditHighlight(holder.caption, r?.first ?: 0, r?.second ?: 0)
+                applyRootTint(holder.root, isBlockWhole(holder.blockIndex, len))
+            }
+            is DividerHolder -> {
+                applyRootTint(holder.root, isBlockWhole(holder.blockIndex, blockLength(holder.blockIndex)))
+            }
+            is TableHolder -> {
+                applyRootTint(holder.root, isBlockWhole(holder.blockIndex, blockLength(holder.blockIndex)))
+            }
+        }
+    }
+
+    private fun blockHighlightRange(idx: Int, len: Int): Pair<Int, Int>? {
+        val s = selStart ?: return null
+        val e = selEnd ?: return null
+        if (idx < s.block || idx > e.block) return null
+        var from = if (idx == s.block) s.pos else 0
+        var to = if (idx == e.block) e.pos else len
+        from = from.coerceIn(0, len)
+        to = to.coerceIn(0, len)
+        if (to <= from) return null
+        return from to to
+    }
+
+    private fun isBlockWhole(idx: Int, len: Int): Boolean {
+        val s = selStart ?: return false
+        val e = selEnd ?: return false
+        if (idx < s.block || idx > e.block) return false
+        if (idx == s.block && s.pos > 0) return false
+        if (idx == e.block && e.pos < len) return false
+        return true
+    }
+
+    private fun setEditHighlight(edit: EditText, from: Int, to: Int) {
+        val sp = edit.text as? Spannable ?: return
+        for (old in sp.getSpans(0, sp.length, DocSelectionSpan::class.java)) sp.removeSpan(old)
+        val n = sp.length
+        val a = from.coerceIn(0, n)
+        val b = to.coerceIn(0, n)
+        if (b > a) sp.setSpan(DocSelectionSpan(), a, b, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        edit.invalidate()
+    }
+
+    private fun applyRootTint(root: View, on: Boolean) {
+        val bg = root.background
+        if (on) {
+            if (bg !is ColorDrawable || bg.color != selColor) root.setBackgroundColor(selColor)
+        } else if (bg is ColorDrawable && bg.color == selColor) {
+            root.background = null
+        }
+    }
+
+    private fun handlePosition(start: Boolean): SelHandlePos? {
+        val p = (if (start) selStart else selEnd) ?: return null
+        return pointToHandlePos(p)
+    }
+
+    private fun handleHitDistance(x: Float, y: Float, start: Boolean): Float {
+        val p = handlePosition(start) ?: return Float.MAX_VALUE
+        return hypot((x - p.x).toDouble(), (y - p.y).toDouble()).toFloat()
+    }
+
+    private fun pointToHandlePos(p: DocPoint): SelHandlePos? {
+        val block = p.block
+        val adapterPos = if (block < 0) 0 else block + 1
+        val holder = recycler.findViewHolderForAdapterPosition(adapterPos)
+        if (holder == null) {
+            var minPos = Int.MAX_VALUE
+            var maxPos = -1
+            for (i in 0 until recycler.childCount) {
+                val c = recycler.getChildAt(i)
+                val ap = recycler.getChildAdapterPosition(c)
+                if (ap == RecyclerView.NO_POSITION) continue
+                if (ap < minPos) minPos = ap
+                if (ap > maxPos) maxPos = ap
+            }
+            if (maxPos < 0) return null
+            return when {
+                adapterPos < minPos -> SelHandlePos(dp(8).toFloat(), 0f)
+                adapterPos > maxPos -> SelHandlePos(recycler.width - dp(8).toFloat(), recycler.height.toFloat())
+                else -> null
+            }
+        }
+        val start = cmpDoc(p, selStart ?: p) <= 0
+        return when (holder) {
+            is HeaderHolder -> editHandlePos(holder.titleEdit, p.pos)
+            is TextViewHolder -> editHandlePos(holder.edit, p.pos)
+            is CodeMathHolder -> editHandlePos(holder.edit, p.pos)
+            is ImageHolder -> editHandlePos(holder.caption, p.pos)
+            is DividerHolder, is TableHolder -> {
+                val loc = IntArray(2)
+                getViewLocInRecycler(holder.itemView, loc)
+                if (start) SelHandlePos(loc[0] + dp(10).toFloat(), loc[1] + dp(22).toFloat())
+                else SelHandlePos(loc[0] + holder.itemView.width - dp(10).toFloat(), loc[1] + holder.itemView.height - dp(4).toFloat())
+            }
+            else -> null
+        }
+    }
+
+    private fun editHandlePos(edit: TextView, pos: Int): SelHandlePos {
+        val loc = IntArray(2)
+        getViewLocInRecycler(edit, loc)
+        val n = edit.text?.length ?: 0
+        val at = pos.coerceIn(0, n)
+        val layout = edit.layout
+        if (layout == null) {
+            return SelHandlePos(loc[0] + edit.totalPaddingLeft + dp(6).toFloat(), loc[1] + edit.height.toFloat())
+        }
+        val line = if (n == 0) 0 else layout.getLineForOffset(at)
+        val hx = if (n == 0) 0f else layout.getPrimaryHorizontal(at)
+        val x = loc[0] + edit.totalPaddingLeft - edit.scrollX + hx
+        val y = loc[1] + edit.totalPaddingTop - edit.scrollY + layout.getLineBottom(line) + handleRadius
+        return SelHandlePos(x, y)
+    }
+
+    private inner class SelectionOverlayView(context: Context) : View(context) {
+        private val handleFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = ecSelectionHandle
+            style = Paint.Style.FILL
+        }
+        private val handleStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.STROKE
+            strokeWidth = 1.5f * density
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (!hasSelection()) return
+            val s = handlePosition(true) ?: return
+            val e = handlePosition(false) ?: s
+            drawHandle(canvas, s)
+            drawHandle(canvas, e)
+        }
+
+        private fun drawHandle(canvas: Canvas, p: SelHandlePos) {
+            handleFill.style = Paint.Style.STROKE
+            handleFill.strokeWidth = 2.5f * density
+            handleFill.strokeCap = Paint.Cap.ROUND
+            canvas.drawLine(p.x, p.y - handleRadius - dp(10).toFloat(), p.x, p.y - handleRadius, handleFill)
+            handleFill.style = Paint.Style.FILL
+            handleFill.strokeWidth = 0f
+            canvas.drawCircle(p.x, p.y, handleRadius, handleFill)
+            canvas.drawCircle(p.x, p.y, handleRadius, handleStroke)
+        }
+    }
+
     fun open(body: String, focusTitle: Boolean, selectAllTitle: Boolean) {
+        clearSelection()
         parseDoc(NativeCore.blockDocumentOpen(noteId, body))
         focusedBlockIndex = -1
         focusedEdit = null
@@ -124,6 +943,7 @@ internal class BlockEditorController(
     }
 
     fun reloadFromBody(body: String) {
+        clearSelection()
         parseDoc(NativeCore.blockDocumentOpen(noteId, body))
         focusedBlockIndex = -1
         focusedEdit = null
@@ -220,6 +1040,7 @@ internal class BlockEditorController(
     }
 
     private fun refreshFromNative(focusBlockIndex: Int = -1, cursorAtStart: Boolean = false) {
+        clearSelection()
         parseDoc(NativeCore.blockDocumentJson())
         adapter.notifyDataSetChanged()
         if (focusBlockIndex in blocks.indices) {
@@ -264,6 +1085,7 @@ internal class BlockEditorController(
     private fun wireFocus(edit: EditText, ctx: EditContext) {
         edit.setOnFocusChangeListener { _, hasFocus ->
             if (hasFocus) {
+                if (hasSelection()) clearSelection()
                 focusedEdit = edit
                 focusedCtx = ctx
                 focusedBlockIndex = ctx.blockIndex
@@ -466,6 +1288,7 @@ internal class BlockEditorController(
 
     private fun applySlashChoice(idx: Int, type: String) {
         if (idx !in blocks.indices || readOnly) return
+        clearSelection()
         NativeCore.blockDocumentSetText(idx, "")
         val b = blocks[idx]
         if (type == "table") {
@@ -486,6 +1309,7 @@ internal class BlockEditorController(
 
     fun insertBlock(type: String) {
         if (readOnly) return
+        clearSelection()
         if (type == "image") {
             onPickImage()
             return
@@ -777,6 +1601,7 @@ internal class BlockEditorController(
             .setTitle("Remove Block")
             .setMessage("Remove this block?")
             .setPositiveButton("Remove") { _, _ ->
+                clearSelection()
                 NativeCore.blockDocumentRemoveBlock(index)
                 if (focusedBlockIndex == index) focusedBlockIndex = -1
                 onContentChanged()
@@ -795,7 +1620,7 @@ internal class BlockEditorController(
     }
 
     private inner class HeaderHolder : RecyclerView.ViewHolder(LinearLayout(activity)) {
-        private val titleEdit: EditText
+        val titleEdit: BlockEditText
         private var suppress = false
 
         init {
@@ -856,7 +1681,7 @@ internal class BlockEditorController(
                     bottomMargin = dp(12)
                 })
             }
-            titleEdit = EditText(activity).apply {
+            titleEdit = BlockEditText(activity).apply {
                 hint = "Title"
                 textSize = 27f
                 setTypeface(Typeface.DEFAULT, Typeface.BOLD)
@@ -873,6 +1698,7 @@ internal class BlockEditorController(
                 isCursorVisible = !readOnly
             }
             col.addView(titleEdit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            wireLongPress(titleEdit)
             titleEdit.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
@@ -956,6 +1782,7 @@ internal class BlockEditorController(
             root.addView(edit, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             attachWatcher(edit, ctx)
             wireFocus(edit, ctx)
+            wireLongPress(edit)
             edit.onDeleteAtStart = { handleBlockDeleteKey(edit, blockIndex) }
             edit.setOnKeyListener { _, keyCode, event ->
                 if (keyCode == KeyEvent.KEYCODE_DEL && event.action == KeyEvent.ACTION_DOWN) {
@@ -1067,7 +1894,7 @@ internal class BlockEditorController(
         val root: LinearLayout = itemView as LinearLayout
         val card: LinearLayout
         val label: TextView
-        val edit: EditText
+        val edit: BlockEditText
         val mathPreview: TextView
         val ctx = EditContext()
         var blockIndex = -1
@@ -1088,7 +1915,7 @@ internal class BlockEditorController(
                 isClickable = true
                 setOnClickListener { editCodeLanguage(blockIndex) }
             }
-            edit = EditText(activity).apply {
+            edit = BlockEditText(activity).apply {
                 background = null
                 setPadding(0, 0, 0, 0)
                 includeFontPadding = false
@@ -1119,6 +1946,7 @@ internal class BlockEditorController(
             }
             attachWatcher(edit, ctx)
             wireFocus(edit, ctx)
+            wireLongPress(edit)
             ctx.onAfterCommit = { e ->
                 if (blockIndex in blocks.indices) {
                     val b = blocks[blockIndex]
@@ -1195,7 +2023,7 @@ internal class BlockEditorController(
     private inner class ImageHolder : BlockHolder(LinearLayout(activity)) {
         val root: LinearLayout = itemView as LinearLayout
         val imageView: ImageView
-        val caption: EditText
+        val caption: BlockEditText
         val ctx = EditContext()
         var blockIndex = -1
 
@@ -1212,7 +2040,7 @@ internal class BlockEditorController(
                     true
                 }
             }
-            caption = EditText(activity).apply {
+            caption = BlockEditText(activity).apply {
                 hint = "Add a caption…"
                 textSize = 13f
                 gravity = Gravity.CENTER
@@ -1231,6 +2059,7 @@ internal class BlockEditorController(
             root.addView(caption, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             attachWatcher(caption, ctx)
             wireFocus(caption, ctx)
+            wireLongPress(caption)
         }
 
         private fun loadImage(src: String) {
@@ -1296,7 +2125,7 @@ internal class BlockEditorController(
         }
 
         private fun makeCell(text: String, header: Boolean, row: Int, col: Int): EditText {
-            val cell = EditText(activity).apply {
+            val cell = BlockEditText(activity).apply {
                 textSize = 14f
                 minWidth = dp(112)
                 maxWidth = dp(210)
@@ -1322,6 +2151,7 @@ internal class BlockEditorController(
             cell.tag = ctx
             attachWatcher(cell, ctx)
             wireFocus(cell, ctx)
+            wireLongPress(cell)
             ctx.suppress = true
             cell.setText(BlockMarkdown.buildEditable(text))
             ctx.suppress = false
@@ -1428,6 +2258,7 @@ internal class BlockEditorController(
         override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int) {
             if (holder is HeaderHolder) {
                 holder.bind()
+                applySelectionToHolder(holder)
                 return
             }
             val idx = position - 1
@@ -1439,6 +2270,7 @@ internal class BlockEditorController(
                 is ImageHolder -> holder.bind(idx, b)
                 is TableHolder -> holder.bind(idx, b)
             }
+            applySelectionToHolder(holder)
         }
     }
 

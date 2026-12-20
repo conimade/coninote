@@ -1871,9 +1871,9 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
         let cap = l.styled.text.len() as i32;
         act.sel_a = act.sel_a.max(0).min(cap);
         act.sel_b = act.sel_b.max(0).min(cap);
-        if act.sel_b <= act.sel_a {
-            act.on = false;
-        }
+        // Keep act.on set even when the selection is empty: this is also the
+        // active-block state that draws the insertion caret (sel_b > sel_a is
+        // checked separately before painting a highlight).
     }
 
     if ed().whole_selected && ed().target == TARGET_NONE {
@@ -5721,7 +5721,6 @@ fn handle_keydown(vk: usize) {
     }
     match vk {
         v if v == VK_ESCAPE as usize => crate::ui_exit_editing(),
-        v if v == VK_RETURN as usize => handle_enter(),
         v if v == VK_TAB as usize => handle_tab(shift),
         v if v == VK_BACK as usize => handle_backspace(),
         v if v == VK_DELETE as usize => handle_delete(),
@@ -5738,6 +5737,12 @@ fn handle_keydown(vk: usize) {
 }
 
 fn handle_char_input(wp: WPARAM) {
+    if wp == 13 {
+        // Enter arrives as WM_CHAR 13 via TranslateMessage; with an IME it can
+        // also be the only message we receive. Handling it here covers both.
+        handle_enter();
+        return;
+    }
     if wp < 32 || wp == 127 {
         return;
     }

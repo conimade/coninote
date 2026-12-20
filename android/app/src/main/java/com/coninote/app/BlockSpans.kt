@@ -45,6 +45,15 @@ internal class CodeSpan : CharacterStyle(), UpdateAppearance {
     }
 }
 
+internal val ecSelection = Color.parseColor("#33007AFF")
+internal val ecSelectionHandle = Color.parseColor("#0A84FF")
+
+internal class DocSelectionSpan : CharacterStyle(), UpdateAppearance {
+    override fun updateDrawState(tp: TextPaint) {
+        tp.bgColor = ecSelection
+    }
+}
+
 internal class LinkSpan(val url: String) : CharacterStyle(), UpdateAppearance {
     override fun updateDrawState(tp: TextPaint) {
         tp.setColor(ecLink)
@@ -255,6 +264,18 @@ internal object BlockMarkdown {
 
 internal class BlockEditText(context: Context) : EditText(context) {
     var onDeleteAtStart: (() -> Boolean)? = null
+    var onLongPress: (() -> Boolean)? = null
+
+    override fun performLongClick(): Boolean {
+        val handler = onLongPress
+        if (handler != null) {
+            try {
+                if (handler()) return true
+            } catch (_: Throwable) {
+            }
+        }
+        return super.performLongClick()
+    }
 
     private fun tryDeleteAtStart(): Boolean {
         val s = selectionStart

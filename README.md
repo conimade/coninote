@@ -16,7 +16,7 @@ A cross-platform **Apple Notes-inspired** note-taking app with a shared **native
   - Title, headings, to-do checklists, bulleted/numbered lists, quotes, code blocks (with language selector), LaTeX math blocks, tables (`+ Row` / `+ Column` / `Delete`), dividers, and images with captions
   - Slash command menu (`/`) and Markdown shortcuts (`# `, `## `, `### `, `- `, `1. `, `- [ ] `, `> `, triple-backtick code fence, `$ `)
   - Inline bold/italic/strikethrough/code/links, undo/redo, select-all/copy of the entire note, keyboard block navigation, and IME composition
-  - Free selection & copy: Windows supports multi-paragraph drag selection across blocks (Shift+click extends, Ctrl+C copies); Android's "Select & Copy…" screen lets you drag native selection handles across paragraphs and tap Copy Selection
+  - Free selection & copy: Windows supports multi-paragraph drag selection across blocks (Shift+click extends, Ctrl+C copies); Android supports direct in-editor selection — long-press a word to select it, drag across paragraphs or drag the blue handles to extend, then tap Copy / Select All / Done in the floating bar (or "Select All" in the "…" menu)
   - Windows: click anywhere in the preview (or double-click a note in the list) to switch directly into block editing
 - **Markdown & Offline LaTeX Math**
   - Headings, bold, italic, strikethrough, code blocks, blockquotes, lists, checklists, links, images

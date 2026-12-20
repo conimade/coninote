@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="apple_yellow">#E5A900</color>
+    <color name="apple_yellow_soft">#FFF6D6</color>
+    <color name="apple_bg">#F2F2F7</color>
+    <color name="apple_card">#FFFFFF</color>
+    <color name="apple_text">#1D1D1F</color>
+    <color name="apple_muted">#6E6E73</color>
+    <color name="apple_green">#34C759</color>
+</resources>

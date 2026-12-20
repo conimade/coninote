@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.ConiNote" parent="Theme.MaterialComponents.Light.NoActionBar">
+        <item name="colorPrimary">@color/apple_yellow</item>
+        <item name="colorPrimaryVariant">@color/apple_yellow</item>
+        <item name="colorSecondary">@color/apple_yellow</item>
+        <item name="colorAccent">@color/apple_yellow</item>
+        <item name="colorControlActivated">@color/apple_yellow</item>
+        <item name="android:colorAccent">@color/apple_yellow</item>
+        <item name="android:windowBackground">@color/apple_card</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="bottomSheetDialogTheme">@style/Theme.ConiNote.BottomSheet</item>
+    </style>
+    <style name="Theme.ConiNote.BottomSheet" parent="Theme.MaterialComponents.Light.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Theme.ConiNote.BottomSheet.Modal</item>
+        <item name="android:windowIsFloating">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+    <style name="Theme.ConiNote.BottomSheet.Modal" parent="Widget.MaterialComponents.BottomSheet.Modal">
+        <item name="android:background">@android:color/transparent</item>
+        <item name="backgroundTint">@android:color/transparent</item>
+    </style>
+</resources>

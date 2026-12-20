@@ -1,0 +1,11 @@
+[package]
+name = "coninote-jni"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "coninote_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+coninote-core = { path = "../coninote-core" }

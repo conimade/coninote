@@ -1,0 +1,289 @@
+use coninote_core::*;
+use std::time::Duration;
+
+#[test]
+fn test_json() {
+    let mut o = Json::object();
+    o["hello"] = Json::from("world");
+    o["num"] = Json::from(42i64);
+    o["flag"] = Json::from(true);
+    o["arr"] = Json::array();
+    o["arr"].push_back(Json::from("a"));
+    o["arr"].push_back(Json::from("b"));
+    let raw = o.dump();
+    let (p, ok) = Json::parse(&raw);
+    assert!(ok);
+    assert_eq!(p.at("hello").as_str(), "world");
+    assert_eq!(p.at("num").as_i64_or(0), 42);
+    assert!(p.at("flag").as_bool_or(false));
+    assert_eq!(p.at("arr").as_array().len(), 2);
+}
+
+#[test]
+fn test_note_markdown_frontmatter_and_helpers() {
+    let mut n = Note::new();
+    n.id = "note-1".to_string();
+    n.title = "Quantum Notes".to_string();
+    n.folder = "Study".to_string();
+    n.pinned = true;
+    n.body = "# Quantum Notes\n- [ ] Read chapter 1\n- [x] Solve $E = mc^2$\nSee [[Linear Algebra]] #physics #latex".to_string();
+    n.tags = extract_tags(&n.body);
+    assert_eq!(n.tags.len(), 2);
+
+    let links = extract_wiki_links(&n.body);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0], "Linear Algebra");
+
+    let md = serialize_note_markdown(&n);
+    let mut parsed = parse_note_markdown(&md, "fallback");
+    assert_eq!(parsed.id, "note-1");
+    assert!(parsed.pinned);
+    assert_eq!(parsed.folder, "Study");
+    assert_eq!(parsed.title, "Quantum Notes");
+
+    assert!(toggle_checklist_item(&mut parsed.body, 0));
+    assert!(parsed.body.contains("- [x] Read chapter 1"));
+}
+
+#[test]
+fn test_latex_and_markdown_render() {
+    let html = render_markdown_to_html(
+        "# Title\nInline $x^2 + \\alpha$ and:\n$$\n\\frac{a+b}{c} = \\sqrt{x}\n$$\n- [x] Done\n- [ ] Todo",
+        "Title",
+        &RenderOptions::default(),
+    );
+    assert!(html.contains("math-inline"));
+    assert!(html.contains("math-block"));
+    assert!(html.contains("m-frac"));
+    assert!(html.contains("m-sqrt"));
+    assert!(html.contains("α"));
+    assert!(html.contains("check-item checked"));
+}
+
+#[test]
+fn test_crdt_and_three_way_merge() {
+    let base = "Line 1\nLine 2\nLine 3";
+    let local = "Line 1 (Windows edit)\nLine 2\nLine 3";
+    let remote = "Line 1\nLine 2\nLine 3 (Android edit)";
+    let merged = three_way_merge(base, local, remote, 2, "win", 2, "android");
+    assert_eq!(merged, "Line 1 (Windows edit)\nLine 2\nLine 3 (Android edit)");
+
+    let op = compute_edit_op(
+        "n1",
+        "Hello world",
+        "Hello ConiNote world",
+        "win",
+        "WinPC",
+        "windows",
+        1,
+        2,
+        100,
+    );
+    assert_eq!(apply_edit_op("Hello world", &op), "Hello ConiNote world");
+    let op_json = edit_op_to_json(&op);
+    let decoded = json_to_edit_op(&op_json).expect("decode edit op");
+    assert_eq!(apply_edit_op("Hello world", &decoded), "Hello ConiNote world");
+}
+
+#[test]
+fn test_block_document_roundtrip_and_editing() {
+    let md = "# Demo Note\n\nHello **bold** *italic* ~~strike~~ \x60inline\x60 $x^2$ [[Wiki]] #tag\n\n## Section\n\n- [ ] Todo one\n- [x] Done\n- Bullet\n1. First\n2. Second\n> Quote line 1\n> Quote line 2\n\n\x60\x60\x60cpp\nint main() { return 0; }\n\x60\x60\x60\n\n$$\n\\frac{a}{b} = \\sqrt{x}\n$$\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n---\n\n![pic](attachments/photo.png)\n";
+    let doc = BlockDocument::from_markdown(md);
+    assert_eq!(doc.title, "Demo Note");
+    assert!(!doc.blocks.is_empty());
+    let mut has_code = false;
+    let mut has_math = false;
+    let mut has_table = false;
+    let mut has_image = false;
+    let mut has_todo = false;
+    for b in &doc.blocks {
+        if b.block_type == BlockType::Code {
+            has_code = true;
+            assert_eq!(b.language, "cpp");
+        }
+        if b.block_type == BlockType::Math {
+            has_math = true;
+            assert!(b.text.contains("\\frac"));
+        }
+        if b.block_type == BlockType::Table {
+            has_table = true;
+            assert_eq!(b.headers.len(), 2);
+            assert_eq!(b.rows.len(), 1);
+        }
+        if b.block_type == BlockType::Image {
+            has_image = true;
+            assert_eq!(b.src, "attachments/photo.png");
+        }
+        if b.block_type == BlockType::Todo {
+            has_todo = true;
+        }
+    }
+    assert!(has_code && has_math && has_table && has_image && has_todo);
+
+    let out = doc.to_markdown();
+    let doc2 = BlockDocument::from_markdown(&out);
+    assert_eq!(doc2.title, doc.title);
+    assert_eq!(doc2.blocks.len(), doc.blocks.len());
+    assert_eq!(doc2.to_markdown(), out);
+
+    let runs = BlockDocument::parse_inline("**b** *i* ~~s~~ \x60c\x60 $m$ [[W]] #t [l](https://x)");
+    let mut rb = false;
+    let mut ri = false;
+    let mut rs = false;
+    let mut rc = false;
+    let mut rm = false;
+    let mut rw = false;
+    let mut rt = false;
+    let mut rl = false;
+    for r in &runs {
+        if r.bold && r.text == "b" { rb = true; }
+        if r.italic && r.text == "i" { ri = true; }
+        if r.strike && r.text == "s" { rs = true; }
+        if r.code && r.text == "c" { rc = true; }
+        if r.math && r.text == "m" { rm = true; }
+        if r.wiki && r.text == "W" { rw = true; }
+        if r.tag && r.text == "#t" { rt = true; }
+        if r.link && r.href == "https://x" && r.text == "l" { rl = true; }
+    }
+    assert!(rb && ri && rs && rc && rm && rw && rt && rl);
+    assert_eq!(
+        BlockDocument::serialize_inline(&runs),
+        "**b** *i* ~~s~~ \x60c\x60 $m$ [[W]] #t [l](https://x)"
+    );
+
+    assert_eq!(BlockDocument::detect_shortcut("# ").block_type, BlockType::Heading1);
+    assert_eq!(BlockDocument::detect_shortcut("## ").block_type, BlockType::Heading2);
+    assert_eq!(BlockDocument::detect_shortcut("- ").block_type, BlockType::Bullet);
+    assert_eq!(BlockDocument::detect_shortcut("1. ").block_type, BlockType::Numbered);
+    assert_eq!(BlockDocument::detect_shortcut("> ").block_type, BlockType::Quote);
+    let todo_sc = BlockDocument::detect_shortcut("- [x] ");
+    assert!(todo_sc.matched && todo_sc.block_type == BlockType::Todo && todo_sc.checked);
+
+    let mut ed = BlockDocument::new();
+    ed.set_title("T");
+    let i = ed.insert_block(0, BlockType::Paragraph, "hello");
+    assert_eq!(i, 0);
+    assert_eq!(ed.blocks.len(), 1);
+    ed.set_text(0, "hello world");
+    assert_eq!(ed.blocks[0].text, "hello world");
+    assert!(ed.undo());
+    assert_eq!(ed.blocks[0].text, "hello");
+    assert!(ed.redo());
+    assert_eq!(ed.blocks[0].text, "hello world");
+    let ni = ed.split_block(0, "hello", "world");
+    assert_eq!(ni, 1);
+    assert_eq!(ed.blocks.len(), 2);
+    assert!(ed.merge_blocks(0, 1, "helloworld"));
+    assert_eq!(ed.blocks.len(), 1);
+    assert_eq!(ed.blocks[0].text, "helloworld");
+    assert!(ed.undo());
+    assert_eq!(ed.blocks.len(), 2);
+    ed.set_type(0, BlockType::Table);
+    ed.set_table_cell(0, 0, 0, "H", true);
+    assert!(ed.add_table_column(0));
+    assert!(ed.add_table_row(0));
+    assert_eq!(ed.blocks[0].headers.len(), 2);
+    assert_eq!(ed.blocks[0].rows.len(), 1);
+    assert!(ed.set_table_cell(0, 0, 1, "cell", false));
+    assert_eq!(ed.blocks[0].rows[0][1], "cell");
+}
+
+#[test]
+fn test_realtime_tcp_sync_between_two_engines() {
+    let dir_a = std::env::temp_dir().join("coninote_test_a");
+    let dir_b = std::env::temp_dir().join("coninote_test_b");
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+
+    let win_app = AppEngine::new(&dir_a.to_string_lossy(), 0);
+    let android_app = AppEngine::new(&dir_b.to_string_lossy(), 0);
+    assert!(win_app.start());
+    assert!(android_app.start());
+
+    let port_b = android_app.lan().listen_port();
+    assert!(win_app.connect_peer("127.0.0.1", port_b));
+    std::thread::sleep(Duration::from_millis(300));
+
+    let created = win_app.create_note("Work", "Shared Live Note", "# Shared Live Note\n\nStart");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let on_android = android_app.store().get_note(&created.id);
+    assert!(on_android.is_some());
+    let on_android = on_android.unwrap();
+    assert_eq!(on_android.title, "Shared Live Note");
+
+    assert!(win_app.update_note_body_realtime(
+        &created.id,
+        "# Shared Live Note\n\nStart + Windows live edit",
+        -1,
+        -1
+    ));
+    std::thread::sleep(Duration::from_millis(300));
+    let on_android = android_app.store().get_note(&created.id).unwrap();
+    assert!(on_android.body.contains("Windows live edit"));
+
+    android_app.set_auto_sync(false);
+    assert!(win_app.update_note_body_realtime(
+        &created.id,
+        "# Shared Live Note\n\nPaused test edit",
+        -1,
+        -1
+    ));
+    std::thread::sleep(Duration::from_millis(250));
+    let on_android = android_app.store().get_note(&created.id).unwrap();
+    assert!(!on_android.body.contains("Paused test edit"));
+
+    win_app.stop();
+    android_app.stop();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn test_utf8_multibyte_parsing_and_edits_no_panic() {
+    // Mixed 1/2/3/4-byte UTF-8 used to make extract_tags slice inside a char.
+    let body = "# 笔记 🎉\n封面é中文\n- [ ] 待办事项 ✅\n#标签 #中文标签 #rust #🚀tag\n![图](attachments/图片é.png)\n[链接](https://example.com/路径)\n[[中文 笔记]] <div>中</div>";
+    let raw = format!(
+        "---\nid: \"u1\"\ntitle: \"中文标题 é🎉 \\\"引号\\\" \\\\\"\nfolder: \"学习\"\n---\n{}",
+        body
+    );
+    let n = parse_note_markdown(&raw, "fallback");
+    assert_eq!(n.id, "u1");
+    assert_eq!(n.title, "中文标题 é🎉 \"引号\" \\");
+    assert_eq!(n.folder, "学习");
+    let tags = extract_tags(body);
+    assert!(tags.iter().any(|t| t == "标签"), "tags: {:?}", tags);
+    assert!(tags.iter().any(|t| t == "中文标签"), "tags: {:?}", tags);
+    assert!(tags.iter().any(|t| t == "🚀tag"), "tags: {:?}", tags);
+    assert!(extract_attachments(body).iter().any(|a| a == "图片é.png"));
+    assert_eq!(extract_wiki_links(body), vec!["中文 笔记".to_string()]);
+    assert!(!extract_snippet(body, 10).is_empty());
+    assert!(!derive_title_from_body(body, "x").is_empty());
+    let html = render_markdown_to_html(body, "标题", &RenderOptions::default());
+    assert!(html.contains("中文标签"));
+    // Directly exercise byte offsets where i+3 lands mid-character.
+    let _ = extract_tags("é中🎉```");
+    let _ = extract_tags("aé中");
+    let mut md = "é中".to_string();
+    assert!(!toggle_checklist_item(&mut md, 0));
+
+    // CRDT edit ops over multi-byte characters sharing leading UTF-8 bytes.
+    let op = compute_edit_op("n", "中", "串", "a", "A", "android", 1, 2, 1);
+    assert_eq!(apply_edit_op("中", &op), "串");
+    let op2 = compute_edit_op("n", "A中", "B串", "a", "A", "android", 1, 2, 1);
+    assert_eq!(apply_edit_op("A中", &op2), "B串");
+    let op3 = compute_edit_op("n", "…", "¦", "a", "A", "android", 1, 2, 1);
+    assert_eq!(apply_edit_op("…", &op3), "¦");
+    let op4 = compute_edit_op(
+        "n",
+        "# 标题\n你好世界",
+        "# 标题\n你好 Rust 世界",
+        "win",
+        "W",
+        "windows",
+        1,
+        2,
+        1,
+    );
+    assert_eq!(apply_edit_op("# 标题\n你好世界", &op4), "# 标题\n你好 Rust 世界");
+}

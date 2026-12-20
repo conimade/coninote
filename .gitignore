@@ -1,0 +1,46 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Windows installer / packaging outputs
+/dist/
+/build/
+
+# Android / Gradle build outputs
+/android/build/
+/android/app/build/
+/android/.gradle/
+/android/.kotlin/
+/android/local.properties
+/android/captures/
+/android/.cxx/
+
+# IDE / editor files
+.idea/
+.vscode/
+*.iml
+*.swp
+*~
+
+# Compiled / packaging artifacts
+*.pdb
+*.ilk
+*.obj
+*.o
+*.a
+*.so
+*.dylib
+*.class
+*.apk
+*.aab
+*.msi
+
+# Signing material
+*.jks
+*.keystore
+
+# Logs and OS junk
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,8 @@
+[package]
+name = "coninote-core"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "coninote_core"
+path = "src/lib.rs"

@@ -1,0 +1,1016 @@
+use crate::crdt::{apply_edit_op, compute_edit_op, edit_op_to_json, json_to_edit_op, three_way_merge, EditOp};
+use crate::json::Json;
+use crate::note::{
+    get_platform_name, now_epoch_ms, note_to_json_str, json_str_to_note, PeerInfo, RemoteCursor,
+};
+use crate::note_store::NoteStore;
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+pub const DISCOVERY_PORT: u16 = 48320;
+pub const DEFAULT_SYNC_PORT: u16 = 48321;
+pub const MULTICAST_GROUP: &str = "239.255.42.99";
+
+pub type PeersCallback = Arc<dyn Fn(Vec<PeerInfo>) + Send + Sync>;
+pub type NoteChangedCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
+pub type RemoteOpCallback = Arc<dyn Fn(&EditOp) + Send + Sync>;
+pub type CursorCallback = Arc<dyn Fn(&RemoteCursor) + Send + Sync>;
+pub type StatusCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Default)]
+pub struct LanCallbacks {
+    pub on_peers: Option<PeersCallback>,
+    pub on_note_changed: Option<NoteChangedCallback>,
+    pub on_remote_op: Option<RemoteOpCallback>,
+    pub on_cursor: Option<CursorCallback>,
+    pub on_status: Option<StatusCallback>,
+}
+
+#[derive(Default)]
+struct PeerLinks {
+    outbound: Option<Arc<Connection>>,
+    inbound: Option<Arc<Connection>>,
+}
+
+struct PeerState {
+    peers: BTreeMap<String, PeerInfo>,
+    links: BTreeMap<String, PeerLinks>,
+    last_auto_connect_ms: BTreeMap<String, i64>,
+}
+
+struct Connection {
+    stream: Mutex<Option<Arc<TcpStream>>>,
+    device_id: Mutex<String>,
+    device_name: Mutex<String>,
+    platform: Mutex<String>,
+    ip: String,
+    port: AtomicU16,
+    outbound: bool,
+    alive: AtomicBool,
+    closed: AtomicBool,
+    send_mutex: Mutex<()>,
+}
+
+impl Connection {
+    fn new(stream: TcpStream, ip: String, port: u16, outbound: bool) -> Connection {
+        Connection {
+            stream: Mutex::new(Some(Arc::new(stream))),
+            device_id: Mutex::new(String::new()),
+            device_name: Mutex::new(String::new()),
+            platform: Mutex::new(String::new()),
+            ip,
+            port: AtomicU16::new(port),
+            outbound,
+            alive: AtomicBool::new(true),
+            closed: AtomicBool::new(false),
+            send_mutex: Mutex::new(()),
+        }
+    }
+
+    fn dev_id(&self) -> String {
+        self.device_id.lock().unwrap().clone()
+    }
+    fn dev_name(&self) -> String {
+        self.device_name.lock().unwrap().clone()
+    }
+    fn platform(&self) -> String {
+        self.platform.lock().unwrap().clone()
+    }
+}
+
+fn close_connection(conn: &Arc<Connection>) {
+    conn.alive.store(false, Ordering::SeqCst);
+    if !conn.closed.swap(true, Ordering::SeqCst) {
+        let stream = conn.stream.lock().unwrap().take();
+        if let Some(s) = stream {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+fn send_json_frame(conn: &Arc<Connection>, json_str: &str) {
+    if !conn.alive.load(Ordering::SeqCst) {
+        return;
+    }
+    let stream = match conn.stream.lock().unwrap().clone() {
+        Some(s) => s,
+        None => {
+            conn.alive.store(false, Ordering::SeqCst);
+            return;
+        }
+    };
+    let _send_guard = conn.send_mutex.lock().unwrap();
+    let len = (json_str.len() as u32).to_be_bytes();
+    let mut w: &TcpStream = &stream;
+    let ok = w.write_all(&len).is_ok() && w.write_all(json_str.as_bytes()).is_ok();
+    if !ok {
+        conn.alive.store(false, Ordering::SeqCst);
+    }
+}
+
+fn recv_exact(stream: &TcpStream, buf: &mut [u8]) -> bool {
+    let mut r: &TcpStream = stream;
+    r.read_exact(buf).is_ok()
+}
+
+struct LanInner {
+    store: Arc<NoteStore>,
+    listen_port: AtomicU16,
+    running: AtomicBool,
+    auto_sync: AtomicBool,
+    listener: Mutex<Option<Arc<TcpListener>>>,
+    udp_sock: Mutex<Option<Arc<UdpSocket>>>,
+    beacon_thread: Mutex<Option<JoinHandle<()>>>,
+    udp_listen_thread: Mutex<Option<JoinHandle<()>>>,
+    accept_thread: Mutex<Option<JoinHandle<()>>>,
+    state: Mutex<PeerState>,
+    active: Mutex<Vec<Arc<Connection>>>,
+    active_cv: Condvar,
+    callbacks: Mutex<LanCallbacks>,
+}
+
+impl LanInner {
+    fn link_state_unlocked(state: &PeerState, device_id: &str) -> String {
+        match state.links.get(device_id) {
+            None => "disconnected".to_string(),
+            Some(links) => {
+                let out = links
+                    .outbound
+                    .as_ref()
+                    .map(|c| c.alive.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                let inp = links
+                    .inbound
+                    .as_ref()
+                    .map(|c| c.alive.load(Ordering::SeqCst))
+                    .unwrap_or(false);
+                if out && inp {
+                    "binded".to_string()
+                } else if out || inp {
+                    "connected".to_string()
+                } else {
+                    "disconnected".to_string()
+                }
+            }
+        }
+    }
+
+    fn primary_connection_unlocked(
+        state: &PeerState,
+        device_id: &str,
+    ) -> Option<Arc<Connection>> {
+        let links = state.links.get(device_id)?;
+        if let Some(out) = &links.outbound {
+            if out.alive.load(Ordering::SeqCst) {
+                return Some(out.clone());
+            }
+        }
+        if let Some(inp) = &links.inbound {
+            if inp.alive.load(Ordering::SeqCst) {
+                return Some(inp.clone());
+            }
+        }
+        None
+    }
+
+    fn discovered_peers(&self) -> Vec<PeerInfo> {
+        let state = self.state.lock().unwrap();
+        let mut out = Vec::with_capacity(state.peers.len());
+        for (id, p) in &state.peers {
+            let mut copy = p.clone();
+            copy.connection_state = LanInner::link_state_unlocked(&state, id);
+            copy.connected = copy.connection_state != "disconnected";
+            out.push(copy);
+        }
+        out
+    }
+
+    fn connected_peer_count(&self) -> i32 {
+        let state = self.state.lock().unwrap();
+        let mut count = 0i32;
+        for links in state.links.values() {
+            let out = links
+                .outbound
+                .as_ref()
+                .map(|c| c.alive.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            let inp = links
+                .inbound
+                .as_ref()
+                .map(|c| c.alive.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            if out || inp {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn emit_peers(&self) {
+        let cb = self.callbacks.lock().unwrap().on_peers.clone();
+        if let Some(cb) = cb {
+            cb(self.discovered_peers());
+        }
+    }
+
+    fn emit_status(&self, msg: &str) {
+        let cb = self.callbacks.lock().unwrap().on_status.clone();
+        if let Some(cb) = cb {
+            cb(msg);
+        }
+    }
+
+    fn send_hello(&self, conn: &Arc<Connection>) {
+        let mut msg = Json::object();
+        msg["type"] = Json::from("hello");
+        msg["device_id"] = Json::from(self.store.device_id());
+        msg["device_name"] = Json::from(self.store.device_name());
+        msg["platform"] = Json::from(get_platform_name());
+        msg["port"] = Json::from(self.listen_port.load(Ordering::SeqCst) as i64);
+        send_json_frame(conn, &msg.dump());
+    }
+
+    fn send_note_list(&self, conn: &Arc<Connection>) {
+        let mut msg = Json::object();
+        msg["type"] = Json::from("note_list");
+        let mut arr = Json::array();
+        for n in self.store.list_notes("All Notes", "", "", true) {
+            let mut item = Json::object();
+            item["id"] = Json::from(n.id.as_str());
+            item["lamport_clock"] = Json::from(n.lamport_clock as i64);
+            item["updated_at"] = Json::from(n.updated_at);
+            arr.push_back(item);
+        }
+        msg["notes"] = arr;
+        send_json_frame(conn, &msg.dump());
+    }
+
+    fn broadcast_json(&self, json_str: &str, exclude_device_id: &str) {
+        let targets: Vec<Arc<Connection>> = {
+            let state = self.state.lock().unwrap();
+            let mut targets = Vec::new();
+            for (id, _links) in &state.links {
+                if id == exclude_device_id {
+                    continue;
+                }
+                if let Some(c) = LanInner::primary_connection_unlocked(&state, id) {
+                    if c.alive.load(Ordering::SeqCst) {
+                        targets.push(c);
+                    }
+                }
+            }
+            targets
+        };
+        for c in &targets {
+            send_json_frame(c, json_str);
+        }
+    }
+
+    fn trigger_sync_all(&self) {
+        let targets: Vec<Arc<Connection>> = {
+            let state = self.state.lock().unwrap();
+            let mut targets = Vec::new();
+            for (id, _links) in &state.links {
+                if let Some(c) = LanInner::primary_connection_unlocked(&state, id) {
+                    if c.alive.load(Ordering::SeqCst) {
+                        targets.push(c);
+                    }
+                }
+            }
+            targets
+        };
+        for c in &targets {
+            self.send_note_list(c);
+        }
+    }
+
+    fn connect_peer_inner(self: &Arc<Self>, ip: &str, port: u16) -> bool {
+        let addr = match SocketAddr::from_str(&format!("{}:{}", ip, port)) {
+            Ok(a) => a,
+            Err(_) => {
+                if let Ok(ip_addr) = IpAddr::from_str(ip) {
+                    SocketAddr::new(ip_addr, port)
+                } else {
+                    return false;
+                }
+            }
+        };
+        let stream = match TcpStream::connect(addr) {
+            Ok(s) => s,
+            Err(_) => return false,
+        };
+        let conn = Arc::new(Connection::new(stream, ip.to_string(), port, true));
+        {
+            let mut active = self.active.lock().unwrap();
+            active.push(conn.clone());
+        }
+        let inner = self.clone();
+        thread::spawn(move || {
+            handle_connection(inner, conn);
+        });
+        true
+    }
+
+    fn handle_message(self: &Arc<Self>, conn: &Arc<Connection>, json_str: &str) {
+        let (j, ok) = Json::parse(json_str);
+        if !ok || !j.is_object() {
+            return;
+        }
+        let typ = j.at("type").as_str().to_string();
+        if typ == "hello" {
+            let dev_id = j.at("device_id").as_str().to_string();
+            if dev_id.is_empty() || dev_id == self.store.device_id() {
+                conn.alive.store(false, Ordering::SeqCst);
+                return;
+            }
+            *conn.device_id.lock().unwrap() = dev_id.clone();
+            *conn.device_name.lock().unwrap() = j.at("device_name").as_str().to_string();
+            *conn.platform.lock().unwrap() = j.at("platform").as_str().to_string();
+            conn.port.store(
+                j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16,
+                Ordering::SeqCst,
+            );
+            let mut replaced: Option<Arc<Connection>> = None;
+            let state_name: String;
+            {
+                let mut state = self.state.lock().unwrap();
+                let entry = state.links.entry(dev_id.clone()).or_default();
+                let slot = if conn.outbound {
+                    &mut entry.outbound
+                } else {
+                    &mut entry.inbound
+                };
+                if let Some(existing) = slot.as_ref() {
+                    if !Arc::ptr_eq(existing, conn) {
+                        replaced = Some(existing.clone());
+                    }
+                }
+                *slot = Some(conn.clone());
+                state_name = LanInner::link_state_unlocked(&state, &dev_id);
+                let now = now_epoch_ms();
+                let p = state.peers.entry(dev_id.clone()).or_default();
+                p.device_id = dev_id.clone();
+                p.device_name = conn.dev_name();
+                p.platform = conn.platform();
+                p.ip = conn.ip.clone();
+                p.port = conn.port.load(Ordering::SeqCst);
+                p.connected = true;
+                p.last_seen_ms = now;
+                p.connection_state = state_name.clone();
+            }
+            if let Some(r) = replaced {
+                close_connection(&r);
+            }
+            self.emit_peers();
+            let name = conn.dev_name();
+            let plat = conn.platform();
+            if state_name == "binded" {
+                self.emit_status(&format!(
+                    "Binded with {} ({}) — two-way sync active",
+                    name, plat
+                ));
+            } else {
+                self.emit_status(&format!(
+                    "Connected to {} ({}) — waiting for two-way bind",
+                    name, plat
+                ));
+            }
+        } else if typ == "note_list" {
+            if !self.auto_sync.load(Ordering::SeqCst) {
+                return;
+            }
+            for item in j.at("notes").as_array() {
+                let id = item.at("id").as_str().to_string();
+                let remote_clk = item.at("lamport_clock").as_i64_or(0).max(0) as u64;
+                let local = self.store.get_note(&id);
+                match local {
+                    None => {
+                        let mut req = Json::object();
+                        req["type"] = Json::from("request_note");
+                        req["note_id"] = Json::from(id.as_str());
+                        send_json_frame(conn, &req.dump());
+                    }
+                    Some(local) => {
+                        if remote_clk > local.lamport_clock {
+                            let mut req = Json::object();
+                            req["type"] = Json::from("request_note");
+                            req["note_id"] = Json::from(id.as_str());
+                            send_json_frame(conn, &req.dump());
+                        } else if local.lamport_clock > remote_clk {
+                            let mut snap = Json::object();
+                            snap["type"] = Json::from("note_snapshot");
+                            let (parsed, _) = Json::parse(&note_to_json_str(&local));
+                            snap["note"] = parsed;
+                            send_json_frame(conn, &snap.dump());
+                        }
+                    }
+                }
+            }
+        } else if typ == "request_note" {
+            let id = j.at("note_id").as_str().to_string();
+            if let Some(n) = self.store.get_note(&id) {
+                let mut snap = Json::object();
+                snap["type"] = Json::from("note_snapshot");
+                let (parsed, _) = Json::parse(&note_to_json_str(&n));
+                snap["note"] = parsed;
+                send_json_frame(conn, &snap.dump());
+            }
+        } else if typ == "note_snapshot" {
+            if !self.auto_sync.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(n) = json_str_to_note(&j.at("note").dump()) {
+                if self.store.upsert_remote_note(&n, "") {
+                    let cb = self.callbacks.lock().unwrap().on_note_changed.clone();
+                    if let Some(cb) = cb {
+                        cb(&n.id, &conn.dev_name());
+                    }
+                }
+            }
+        } else if typ == "note_op" {
+            if !self.auto_sync.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Some(op) = json_to_edit_op(json_str) {
+                let cb = self.callbacks.lock().unwrap().on_remote_op.clone();
+                if let Some(cb) = cb {
+                    cb(&op);
+                }
+            }
+        } else if typ == "note_delete" {
+            if !self.auto_sync.load(Ordering::SeqCst) {
+                return;
+            }
+            let id = j.at("note_id").as_str().to_string();
+            let perm = j.at("permanent").as_bool_or(false);
+            self.store.delete_note(&id, perm);
+            let cb = self.callbacks.lock().unwrap().on_note_changed.clone();
+            if let Some(cb) = cb {
+                cb(&id, &conn.dev_name());
+            }
+        } else if typ == "cursor_update" {
+            let c = RemoteCursor {
+                note_id: j.at("note_id").as_str().to_string(),
+                device_id: j.at("device_id").as_str().to_string(),
+                device_name: j.at("device_name").as_str().to_string(),
+                platform: j.at("platform").as_str().to_string(),
+                cursor_pos: j.at("cursor_pos").as_i32_or(0),
+                line: j.at("line").as_i32_or(0),
+                updated_ms: now_epoch_ms(),
+            };
+            let cb = self.callbacks.lock().unwrap().on_cursor.clone();
+            if let Some(cb) = cb {
+                cb(&c);
+            }
+        } else if typ == "sync_request" {
+            self.send_note_list(conn);
+        }
+    }
+}
+
+fn handle_connection(inner: Arc<LanInner>, conn: Arc<Connection>) {
+    struct ActiveGuard {
+        inner: Arc<LanInner>,
+        conn: Arc<Connection>,
+    }
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            let mut active = self.inner.active.lock().unwrap();
+            active.retain(|c| !Arc::ptr_eq(c, &self.conn));
+            if active.is_empty() {
+                self.inner.active_cv.notify_all();
+            }
+        }
+    }
+    let _guard = ActiveGuard {
+        inner: inner.clone(),
+        conn: conn.clone(),
+    };
+    let reader = match conn.stream.lock().unwrap().clone() {
+        Some(s) => s,
+        None => return,
+    };
+    inner.send_hello(&conn);
+    if inner.auto_sync.load(Ordering::SeqCst) {
+        inner.send_note_list(&conn);
+    }
+    while inner.running.load(Ordering::SeqCst) && conn.alive.load(Ordering::SeqCst) {
+        let mut len_buf = [0u8; 4];
+        if !recv_exact(&reader, &mut len_buf) {
+            break;
+        }
+        let len = u32::from_be_bytes(len_buf);
+        if len == 0 || len > 16 * 1024 * 1024 {
+            break;
+        }
+        let mut buf = vec![0u8; len as usize];
+        if !recv_exact(&reader, &mut buf) {
+            break;
+        }
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        inner.handle_message(&conn, &text);
+    }
+    close_connection(&conn);
+    let dev_id = conn.dev_id();
+    if !dev_id.is_empty() {
+        let state_name: String;
+        {
+            let mut state = inner.state.lock().unwrap();
+            if let Some(links) = state.links.get_mut(&dev_id) {
+                if let Some(out) = &links.outbound {
+                    if Arc::ptr_eq(out, &conn) {
+                        links.outbound = None;
+                    }
+                }
+                if let Some(inp) = &links.inbound {
+                    if Arc::ptr_eq(inp, &conn) {
+                        links.inbound = None;
+                    }
+                }
+                if links.outbound.is_none() && links.inbound.is_none() {
+                    state.links.remove(&dev_id);
+                }
+            }
+            state_name = LanInner::link_state_unlocked(&state, &dev_id);
+            if let Some(p) = state.peers.get_mut(&dev_id) {
+                p.connected = state_name != "disconnected";
+                p.connection_state = state_name.clone();
+            }
+        }
+        inner.emit_peers();
+        let name = conn.dev_name();
+        if state_name == "disconnected" {
+            inner.emit_status(&format!("Peer disconnected: {}", name));
+        } else if state_name == "connected" {
+            inner.emit_status(&format!(
+                "Connected (one-way) with {} — waiting for two-way bind",
+                name
+            ));
+        }
+    }
+}
+
+fn accept_loop(inner: Arc<LanInner>) {
+    while inner.running.load(Ordering::SeqCst) {
+        let listener = inner.listener.lock().unwrap().clone();
+        let listener = match listener {
+            Some(l) => l,
+            None => break,
+        };
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                let ip = match addr.ip() {
+                    IpAddr::V4(v4) => v4.to_string(),
+                    IpAddr::V6(v6) => v6.to_string(),
+                };
+                let _ = stream.set_nonblocking(false);
+                let conn = Arc::new(Connection::new(stream, ip, DEFAULT_SYNC_PORT, false));
+                {
+                    let mut active = inner.active.lock().unwrap();
+                    active.push(conn.clone());
+                }
+                let inner2 = inner.clone();
+                thread::spawn(move || {
+                    handle_connection(inner2, conn);
+                });
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(_) => {
+                if !inner.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
+fn beacon_loop(inner: Arc<LanInner>) {
+    let send_sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let _ = send_sock.set_broadcast(true);
+    let mcast: SocketAddr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(239, 255, 42, 99)),
+        DISCOVERY_PORT,
+    );
+    let bcast: SocketAddr = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(255, 255, 255, 255)),
+        DISCOVERY_PORT,
+    );
+    while inner.running.load(Ordering::SeqCst) {
+        let mut msg = Json::object();
+        msg["type"] = Json::from("coninote_beacon");
+        msg["device_id"] = Json::from(inner.store.device_id());
+        msg["device_name"] = Json::from(inner.store.device_name());
+        msg["platform"] = Json::from(get_platform_name());
+        msg["port"] = Json::from(inner.listen_port.load(Ordering::SeqCst) as i64);
+        let payload = msg.dump();
+        let _ = send_sock.send_to(payload.as_bytes(), mcast);
+        let _ = send_sock.send_to(payload.as_bytes(), bcast);
+        for _ in 0..20 {
+            if !inner.running.load(Ordering::SeqCst) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+fn udp_listen_loop(inner: Arc<LanInner>) {
+    let mut buf = [0u8; 2048];
+    while inner.running.load(Ordering::SeqCst) {
+        let sock = inner.udp_sock.lock().unwrap().clone();
+        let sock = match sock {
+            Some(s) => s,
+            None => {
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let (n, sender) = match sock.recv_from(&mut buf) {
+            Ok((n, addr)) => (n, addr),
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => continue,
+        };
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let (j, ok) = Json::parse(&text);
+        if !ok || !j.is_object() {
+            continue;
+        }
+        if j.at("type").as_str() != "coninote_beacon" {
+            continue;
+        }
+        let dev_id = j.at("device_id").as_str().to_string();
+        if dev_id.is_empty() || dev_id == inner.store.device_id() {
+            continue;
+        }
+        let ip_str = sender.ip().to_string();
+        let mut p = PeerInfo::default();
+        p.device_id = dev_id.clone();
+        p.device_name = j.at("device_name").as_str().to_string();
+        p.platform = j.at("platform").as_str().to_string();
+        p.ip = ip_str;
+        p.port = j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16;
+        p.last_seen_ms = now_epoch_ms();
+
+        let should_auto_connect: bool;
+        {
+            let mut state = inner.state.lock().unwrap();
+            let st = LanInner::link_state_unlocked(&state, &dev_id);
+            p.connection_state = st.clone();
+            p.connected = st != "disconnected";
+            let last_seen = p.last_seen_ms;
+            let port = p.port;
+            let ip = p.ip.clone();
+            state.peers.insert(dev_id.clone(), p);
+            let has_outbound = state
+                .links
+                .get(&dev_id)
+                .and_then(|l| l.outbound.as_ref())
+                .map(|c| c.alive.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            let mut auto = false;
+            if inner.auto_sync.load(Ordering::SeqCst) && !has_outbound {
+                let can = match state.last_auto_connect_ms.get(&dev_id) {
+                    Some(ts) => last_seen - *ts > 2500,
+                    None => true,
+                };
+                if can {
+                    state.last_auto_connect_ms.insert(dev_id.clone(), last_seen);
+                    auto = true;
+                }
+            }
+            should_auto_connect = auto;
+            if auto {
+                let inner2 = inner.clone();
+                thread::spawn(move || {
+                    if inner2.running.load(Ordering::SeqCst) {
+                        inner2.connect_peer_inner(&ip, port);
+                    }
+                });
+            }
+        }
+        inner.emit_peers();
+        let _ = should_auto_connect;
+    }
+}
+
+pub struct LanSyncManager {
+    inner: Arc<LanInner>,
+}
+
+impl LanSyncManager {
+    pub fn new(store: Arc<NoteStore>, listen_port: u16) -> LanSyncManager {
+        LanSyncManager {
+            inner: Arc::new(LanInner {
+                store,
+                listen_port: AtomicU16::new(listen_port),
+                running: AtomicBool::new(false),
+                auto_sync: AtomicBool::new(true),
+                listener: Mutex::new(None),
+                udp_sock: Mutex::new(None),
+                beacon_thread: Mutex::new(None),
+                udp_listen_thread: Mutex::new(None),
+                accept_thread: Mutex::new(None),
+                state: Mutex::new(PeerState {
+                    peers: BTreeMap::new(),
+                    links: BTreeMap::new(),
+                    last_auto_connect_ms: BTreeMap::new(),
+                }),
+                active: Mutex::new(Vec::new()),
+                active_cv: Condvar::new(),
+                callbacks: Mutex::new(LanCallbacks::default()),
+            }),
+        }
+    }
+
+    pub fn set_callbacks(&self, cb: LanCallbacks) {
+        *self.inner.callbacks.lock().unwrap() = cb;
+    }
+
+    pub fn start(&self) -> bool {
+        if self.inner.running.swap(true, Ordering::SeqCst) {
+            return true;
+        }
+        let requested = self.inner.listen_port.load(Ordering::SeqCst);
+        let listener = match TcpListener::bind(("0.0.0.0", requested)) {
+            Ok(l) => l,
+            Err(_) => match TcpListener::bind(("0.0.0.0", 0)) {
+                Ok(l) => l,
+                Err(_) => {
+                    self.inner.running.store(false, Ordering::SeqCst);
+                    return false;
+                }
+            },
+        };
+        if let Ok(addr) = listener.local_addr() {
+            self.inner.listen_port.store(addr.port(), Ordering::SeqCst);
+        }
+        let _ = listener.set_nonblocking(true);
+        *self.inner.listener.lock().unwrap() = Some(Arc::new(listener));
+
+        if let Ok(udp) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
+            let _ = udp.set_broadcast(true);
+            let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = udp.join_multicast_v4(
+                &Ipv4Addr::new(239, 255, 42, 99),
+                &Ipv4Addr::new(0, 0, 0, 0),
+            );
+            *self.inner.udp_sock.lock().unwrap() = Some(Arc::new(udp));
+        }
+
+        let inner = self.inner.clone();
+        let h = thread::spawn(move || accept_loop(inner));
+        *self.inner.accept_thread.lock().unwrap() = Some(h);
+        let inner = self.inner.clone();
+        let h = thread::spawn(move || udp_listen_loop(inner));
+        *self.inner.udp_listen_thread.lock().unwrap() = Some(h);
+        let inner = self.inner.clone();
+        let h = thread::spawn(move || beacon_loop(inner));
+        *self.inner.beacon_thread.lock().unwrap() = Some(h);
+
+        self.inner.emit_status(&format!(
+            "LAN discovery active on port {}",
+            self.inner.listen_port.load(Ordering::SeqCst)
+        ));
+        true
+    }
+
+    pub fn stop(&self) {
+        if !self.inner.running.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        *self.inner.listener.lock().unwrap() = None;
+        *self.inner.udp_sock.lock().unwrap() = None;
+        if let Some(h) = self.inner.beacon_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.inner.udp_listen_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.inner.accept_thread.lock().unwrap().take() {
+            let _ = h.join();
+        }
+
+        let mut to_close: Vec<Arc<Connection>> = Vec::new();
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            for (_id, links) in state.links.iter() {
+                if let Some(o) = &links.outbound {
+                    to_close.push(o.clone());
+                }
+                if let Some(i) = &links.inbound {
+                    to_close.push(i.clone());
+                }
+            }
+            state.links.clear();
+        }
+        {
+            let active = self.inner.active.lock().unwrap();
+            for c in active.iter() {
+                to_close.push(c.clone());
+            }
+        }
+        for c in &to_close {
+            close_connection(c);
+        }
+        let mut active = self.inner.active.lock().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !active.is_empty() && std::time::Instant::now() < deadline {
+            let (guard, _res) = self
+                .inner
+                .active_cv
+                .wait_timeout(active, Duration::from_millis(200))
+                .unwrap();
+            active = guard;
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner.running.load(Ordering::SeqCst)
+    }
+
+    pub fn listen_port(&self) -> u16 {
+        self.inner.listen_port.load(Ordering::SeqCst)
+    }
+
+    pub fn set_auto_sync(&self, enabled: bool) {
+        self.inner.auto_sync.store(enabled, Ordering::SeqCst);
+        self.inner.emit_status(if enabled {
+            "Auto-sync resumed"
+        } else {
+            "Auto-sync paused"
+        });
+        if enabled {
+            self.inner.trigger_sync_all();
+        }
+    }
+
+    pub fn auto_sync_enabled(&self) -> bool {
+        self.inner.auto_sync.load(Ordering::SeqCst)
+    }
+
+    pub fn discovered_peers(&self) -> Vec<PeerInfo> {
+        self.inner.discovered_peers()
+    }
+
+    pub fn connected_peer_count(&self) -> i32 {
+        self.inner.connected_peer_count()
+    }
+
+    pub fn local_ip(&self) -> String {
+        let sock = match UdpSocket::bind("0.0.0.0:0") {
+            Ok(s) => s,
+            Err(_) => return String::new(),
+        };
+        if sock.connect("8.8.8.8:53").is_ok() {
+            if let Ok(addr) = sock.local_addr() {
+                return addr.ip().to_string();
+            }
+        }
+        String::new()
+    }
+
+    pub fn connect_peer(&self, ip: &str, port: u16) -> bool {
+        self.inner.connect_peer_inner(ip, port)
+    }
+
+    pub fn disconnect_peer(&self, device_id: &str) {
+        let mut closed: Vec<Arc<Connection>> = Vec::new();
+        {
+            let mut state = self.inner.state.lock().unwrap();
+            if let Some(links) = state.links.remove(device_id) {
+                if let Some(o) = links.outbound {
+                    closed.push(o);
+                }
+                if let Some(i) = links.inbound {
+                    closed.push(i);
+                }
+            }
+            if let Some(p) = state.peers.get_mut(device_id) {
+                p.connected = false;
+                p.connection_state = "disconnected".to_string();
+            }
+        }
+        for c in &closed {
+            close_connection(c);
+        }
+        self.inner.emit_peers();
+    }
+
+    pub fn trigger_sync_all(&self) {
+        self.inner.trigger_sync_all();
+    }
+
+    pub fn broadcast_note_snapshot(&self, note: &crate::note::Note) {
+        if !self.inner.auto_sync.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut snap = Json::object();
+        snap["type"] = Json::from("note_snapshot");
+        let (parsed, _) = Json::parse(&note_to_json_str(note));
+        snap["note"] = parsed;
+        self.inner.broadcast_json(&snap.dump(), "");
+    }
+
+    pub fn broadcast_note_op(&self, op: &EditOp) {
+        if !self.inner.auto_sync.load(Ordering::SeqCst) {
+            return;
+        }
+        self.inner
+            .broadcast_json(&edit_op_to_json(op), &op.author_id);
+    }
+
+    pub fn broadcast_note_delete(&self, note_id: &str) {
+        if !self.inner.auto_sync.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut msg = Json::object();
+        msg["type"] = Json::from("note_delete");
+        msg["note_id"] = Json::from(note_id);
+        self.inner.broadcast_json(&msg.dump(), "");
+    }
+
+    pub fn broadcast_cursor(&self, cursor: &RemoteCursor) {
+        if !self.inner.auto_sync.load(Ordering::SeqCst) {
+            return;
+        }
+        let mut msg = Json::object();
+        msg["type"] = Json::from("cursor_update");
+        msg["note_id"] = Json::from(cursor.note_id.as_str());
+        msg["device_id"] = Json::from(cursor.device_id.as_str());
+        msg["device_name"] = Json::from(cursor.device_name.as_str());
+        msg["platform"] = Json::from(cursor.platform.as_str());
+        msg["cursor_pos"] = Json::from(cursor.cursor_pos as i64);
+        msg["line"] = Json::from(cursor.line as i64);
+        self.inner.broadcast_json(&msg.dump(), "");
+    }
+}
+
+impl Drop for LanSyncManager {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn make_remote_op_candidate(current: &str, op: &EditOp) -> String {
+    apply_edit_op(current, op)
+}
+
+pub fn compute_local_op(
+    note_id: &str,
+    old_text: &str,
+    new_text: &str,
+    author_id: &str,
+    author_name: &str,
+    platform: &str,
+    base_clock: u64,
+    new_clock: u64,
+    ts_ms: i64,
+) -> EditOp {
+    compute_edit_op(
+        note_id,
+        old_text,
+        new_text,
+        author_id,
+        author_name,
+        platform,
+        base_clock,
+        new_clock,
+        ts_ms,
+    )
+}
+
+pub fn merge_remote_text(
+    local_body: &str,
+    remote_candidate: &str,
+    local_clock: u64,
+    local_id: &str,
+    remote_clock: u64,
+    remote_id: &str,
+) -> String {
+    three_way_merge(
+        local_body,
+        local_body,
+        remote_candidate,
+        local_clock,
+        local_id,
+        remote_clock,
+        remote_id,
+    )
+}

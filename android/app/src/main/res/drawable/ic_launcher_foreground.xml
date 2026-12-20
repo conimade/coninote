@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- White note page -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M38,28 L70,28 A4,4 0 0 1 74,32 L74,74 A4,4 0 0 1 70,78 L38,78 A4,4 0 0 1 34,74 L34,32 A4,4 0 0 1 38,28 Z" />
+    <!-- Gold header strip -->
+    <path
+        android:fillColor="#F6B837"
+        android:pathData="M37,28 L71,28 A3,3 0 0 1 74,31 L74,34.5 L34,34.5 L34,31 A3,3 0 0 1 37,28 Z" />
+    <!-- Ink lines -->
+    <path
+        android:fillColor="#403C37"
+        android:pathData="M41.7,44 H66.3 A1.7,1.7 0 0 1 68,45.7 A1.7,1.7 0 0 1 66.3,47.4 H41.7 A1.7,1.7 0 0 1 40,45.7 A1.7,1.7 0 0 1 41.7,44 Z" />
+    <path
+        android:fillColor="#403C37"
+        android:pathData="M41.7,52.5 H66.3 A1.7,1.7 0 0 1 68,54.2 A1.7,1.7 0 0 1 66.3,55.9 H41.7 A1.7,1.7 0 0 1 40,54.2 A1.7,1.7 0 0 1 41.7,52.5 Z" />
+    <path
+        android:fillColor="#403C37"
+        android:pathData="M41.7,61 H56.3 A1.7,1.7 0 0 1 58,62.7 A1.7,1.7 0 0 1 56.3,64.4 H41.7 A1.7,1.7 0 0 1 40,62.7 A1.7,1.7 0 0 1 41.7,61 Z" />
+</vector>

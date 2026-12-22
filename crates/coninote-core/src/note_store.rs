@@ -17,6 +17,7 @@ struct Inner {
     custom_folders: Vec<String>,
     ssh_config: SshConfig,
     auto_sync: bool,
+    known_devices: Vec<String>,
 }
 
 pub struct NoteStore {
@@ -50,6 +51,33 @@ fn write_file_all(p: &Path, content: &str) -> bool {
     fs::write(p, content.as_bytes()).is_ok()
 }
 
+/// Write a file atomically: temp file -> fsync -> rename over target.
+fn write_file_atomic(p: &Path, content: &str) -> bool {
+    use std::io::Write;
+    if let Some(parent) = p.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = p.with_extension("json.tmp");
+    let ok = (|| -> bool {
+        let mut f = match fs::File::create(&tmp) {
+            Ok(f) => f,
+            Err(_) => return false,
+        };
+        if f.write_all(content.as_bytes()).is_err() {
+            return false;
+        }
+        if f.sync_all().is_err() {
+            return false;
+        }
+        drop(f);
+        fs::rename(&tmp, p).is_ok()
+    })();
+    if !ok {
+        let _ = fs::remove_file(&tmp);
+    }
+    ok
+}
+
 impl NoteStore {
     pub fn new(data_dir: &str) -> NoteStore {
         NoteStore {
@@ -61,6 +89,7 @@ impl NoteStore {
                 custom_folders: Vec::new(),
                 ssh_config: SshConfig::default(),
                 auto_sync: true,
+                known_devices: Vec::new(),
             }),
         }
     }
@@ -93,6 +122,10 @@ impl NoteStore {
         Path::new(&self.data_dir).join("settings.json")
     }
 
+    fn known_devices_path(&self) -> PathBuf {
+        Path::new(&self.data_dir).join("known_devices.json")
+    }
+
     pub fn device_id(&self) -> String {
         self.inner.lock().unwrap().device_id.clone()
     }
@@ -107,6 +140,59 @@ impl NoteStore {
             inner.device_name = name.to_string();
             self.save_settings_unlocked(&inner);
         }
+    }
+
+    fn load_known_devices_unlocked(&self, inner: &mut Inner) {
+        inner.known_devices.clear();
+        let raw = read_file_all(&self.known_devices_path());
+        if raw.is_empty() {
+            return;
+        }
+        let (j, ok) = Json::parse(&raw);
+        if !ok || !j.is_array() {
+            return;
+        }
+        for item in j.as_array() {
+            if !item.is_string() {
+                continue;
+            }
+            let name = item.as_str().trim();
+            if !name.is_empty() && !inner.known_devices.iter().any(|d| d == name) {
+                inner.known_devices.push(name.to_string());
+            }
+        }
+    }
+
+    pub fn known_devices(&self) -> Vec<String> {
+        self.inner.lock().unwrap().known_devices.clone()
+    }
+
+    pub fn is_known_device(&self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        inner.known_devices.iter().any(|d| d == name)
+    }
+
+    /// Remember a device name that has successfully completed a connection handshake.
+    /// Returns true when the device was newly added and persisted.
+    pub fn remember_device(&self, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if inner.known_devices.iter().any(|d| d == name) {
+            return false;
+        }
+        inner.known_devices.push(name.to_string());
+        let mut arr = Json::array();
+        for d in &inner.known_devices {
+            arr.push_back(Json::from(d.as_str()));
+        }
+        write_file_atomic(&self.known_devices_path(), &arr.dump())
     }
 
     fn save_settings_unlocked(&self, inner: &Inner) {
@@ -178,6 +264,7 @@ impl NoteStore {
         {
             let mut inner = self.inner.lock().unwrap();
             self.load_settings_unlocked(&mut inner);
+            self.load_known_devices_unlocked(&mut inner);
             if inner.device_id.is_empty() {
                 inner.device_id = generate_uuid();
                 inner.device_name = get_default_device_name();

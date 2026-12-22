@@ -82,6 +82,21 @@ impl Connection {
     fn platform(&self) -> String {
         self.platform.lock().unwrap().clone()
     }
+    fn identity_key(&self) -> String {
+        device_identity_key(&self.dev_name(), &self.dev_id())
+    }
+}
+
+/// Devices are identified by their (trimmed) device name so the same physical device
+/// keeps a single entry even if its device id / IP / port changes. Fall back to the
+/// device id only when the name is empty.
+fn device_identity_key(device_name: &str, device_id: &str) -> String {
+    let name = device_name.trim();
+    if !name.is_empty() {
+        format!("name:{}", name)
+    } else {
+        format!("id:{}", device_id)
+    }
 }
 
 fn close_connection(conn: &Arc<Connection>) {
@@ -397,6 +412,101 @@ impl LanInner {
         true
     }
 
+    fn handle_beacon(
+        self: &Arc<Self>,
+        dev_id: String,
+        device_name: String,
+        platform: String,
+        ip_str: String,
+        port: u16,
+        now: i64,
+    ) {
+        let device_name = device_name.trim().to_string();
+        // Same-name devices (even with a different device id) share one identity/list entry.
+        let key = device_identity_key(&device_name, &dev_id);
+        let is_known = !device_name.is_empty() && self.store.is_known_device(&device_name);
+
+        let mut to_close: Vec<Arc<Connection>> = Vec::new();
+        let mut connect_target: Option<(String, u16)> = None;
+        {
+            let mut state = self.state.lock().unwrap();
+
+            // If the connected address for this device changed, drop the stale outbound
+            // link and switch to the newly advertised address below.
+            let mut addr_changed = false;
+            let mut remove_links = false;
+            if let Some(links) = state.links.get_mut(&key) {
+                if let Some(out) = links.outbound.as_ref() {
+                    if out.alive.load(Ordering::SeqCst) {
+                        let out_port = out.port.load(Ordering::SeqCst);
+                        if out.ip != ip_str || out_port != port {
+                            addr_changed = true;
+                            to_close.push(out.clone());
+                            links.outbound = None;
+                        }
+                    } else {
+                        links.outbound = None;
+                    }
+                }
+                if let Some(inp) = links.inbound.as_ref() {
+                    if !inp.alive.load(Ordering::SeqCst) {
+                        links.inbound = None;
+                    }
+                }
+                if links.outbound.is_none() && links.inbound.is_none() {
+                    remove_links = true;
+                }
+            }
+            if remove_links {
+                state.links.remove(&key);
+            }
+
+            let st = LanInner::link_state_unlocked(&state, &key);
+            let p = state.peers.entry(key.clone()).or_default();
+            p.device_id = dev_id;
+            p.device_name = device_name;
+            p.platform = platform;
+            p.ip = ip_str.clone();
+            p.port = port;
+            p.last_seen_ms = now;
+            p.connected = st != "disconnected";
+            p.connection_state = st;
+
+            let has_outbound = state
+                .links
+                .get(&key)
+                .and_then(|l| l.outbound.as_ref())
+                .map(|c| c.alive.load(Ordering::SeqCst))
+                .unwrap_or(false);
+            // Remembered devices always auto-reconnect when rediscovered, even if
+            // their IP/port changed. Other devices auto-connect while auto-sync is on.
+            let allow_auto = self.auto_sync.load(Ordering::SeqCst) || is_known;
+            if allow_auto && !has_outbound {
+                let can = addr_changed
+                    || match state.last_auto_connect_ms.get(&key) {
+                        Some(ts) => now - *ts > 2500,
+                        None => true,
+                    };
+                if can {
+                    state.last_auto_connect_ms.insert(key.clone(), now);
+                    connect_target = Some((ip_str, port));
+                }
+            }
+        }
+        for c in &to_close {
+            close_connection(c);
+        }
+        if let Some((ip, port)) = connect_target {
+            let inner2 = self.clone();
+            thread::spawn(move || {
+                if inner2.running.load(Ordering::SeqCst) {
+                    inner2.connect_peer_inner(&ip, port);
+                }
+            });
+        }
+        self.emit_peers();
+    }
+
     fn handle_message(self: &Arc<Self>, conn: &Arc<Connection>, json_str: &str) {
         let (j, ok) = Json::parse(json_str);
         if !ok || !j.is_object() {
@@ -409,18 +519,19 @@ impl LanInner {
                 conn.alive.store(false, Ordering::SeqCst);
                 return;
             }
+            let dev_name = j.at("device_name").as_str().trim().to_string();
+            let platform = j.at("platform").as_str().to_string();
+            let hello_port = j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16;
             *conn.device_id.lock().unwrap() = dev_id.clone();
-            *conn.device_name.lock().unwrap() = j.at("device_name").as_str().to_string();
-            *conn.platform.lock().unwrap() = j.at("platform").as_str().to_string();
-            conn.port.store(
-                j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16,
-                Ordering::SeqCst,
-            );
+            *conn.device_name.lock().unwrap() = dev_name.clone();
+            *conn.platform.lock().unwrap() = platform.clone();
+            conn.port.store(hello_port, Ordering::SeqCst);
+            let key = device_identity_key(&dev_name, &dev_id);
             let mut replaced: Option<Arc<Connection>> = None;
             let state_name: String;
             {
                 let mut state = self.state.lock().unwrap();
-                let entry = state.links.entry(dev_id.clone()).or_default();
+                let entry = state.links.entry(key.clone()).or_default();
                 let slot = if conn.outbound {
                     &mut entry.outbound
                 } else {
@@ -432,20 +543,23 @@ impl LanInner {
                     }
                 }
                 *slot = Some(conn.clone());
-                state_name = LanInner::link_state_unlocked(&state, &dev_id);
+                state_name = LanInner::link_state_unlocked(&state, &key);
                 let now = now_epoch_ms();
-                let p = state.peers.entry(dev_id.clone()).or_default();
-                p.device_id = dev_id.clone();
-                p.device_name = conn.dev_name();
-                p.platform = conn.platform();
+                let p = state.peers.entry(key.clone()).or_default();
+                p.device_id = dev_id;
+                p.device_name = dev_name.clone();
+                p.platform = platform;
                 p.ip = conn.ip.clone();
-                p.port = conn.port.load(Ordering::SeqCst);
+                p.port = hello_port;
                 p.connected = true;
                 p.last_seen_ms = now;
                 p.connection_state = state_name.clone();
             }
             if let Some(r) = replaced {
                 close_connection(&r);
+            }
+            if !dev_name.is_empty() {
+                self.store.remember_device(&dev_name);
             }
             self.emit_peers();
             let name = conn.dev_name();
@@ -621,12 +735,12 @@ fn handle_connection(inner: Arc<LanInner>, conn: Arc<Connection>) {
         inner.handle_message(&conn, &text);
     }
     close_connection(&conn);
-    let dev_id = conn.dev_id();
-    if !dev_id.is_empty() {
+    if !conn.dev_id().is_empty() {
+        let key = conn.identity_key();
         let state_name: String;
         {
             let mut state = inner.state.lock().unwrap();
-            if let Some(links) = state.links.get_mut(&dev_id) {
+            if let Some(links) = state.links.get_mut(&key) {
                 if let Some(out) = &links.outbound {
                     if Arc::ptr_eq(out, &conn) {
                         links.outbound = None;
@@ -638,11 +752,11 @@ fn handle_connection(inner: Arc<LanInner>, conn: Arc<Connection>) {
                     }
                 }
                 if links.outbound.is_none() && links.inbound.is_none() {
-                    state.links.remove(&dev_id);
+                    state.links.remove(&key);
                 }
             }
-            state_name = LanInner::link_state_unlocked(&state, &dev_id);
-            if let Some(p) = state.peers.get_mut(&dev_id) {
+            state_name = LanInner::link_state_unlocked(&state, &key);
+            if let Some(p) = state.peers.get_mut(&key) {
                 p.connected = state_name != "disconnected";
                 p.connection_state = state_name.clone();
             }
@@ -764,53 +878,10 @@ fn udp_listen_loop(inner: Arc<LanInner>) {
             continue;
         }
         let ip_str = sender.ip().to_string();
-        let mut p = PeerInfo::default();
-        p.device_id = dev_id.clone();
-        p.device_name = j.at("device_name").as_str().to_string();
-        p.platform = j.at("platform").as_str().to_string();
-        p.ip = ip_str;
-        p.port = j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16;
-        p.last_seen_ms = now_epoch_ms();
-
-        let should_auto_connect: bool;
-        {
-            let mut state = inner.state.lock().unwrap();
-            let st = LanInner::link_state_unlocked(&state, &dev_id);
-            p.connection_state = st.clone();
-            p.connected = st != "disconnected";
-            let last_seen = p.last_seen_ms;
-            let port = p.port;
-            let ip = p.ip.clone();
-            state.peers.insert(dev_id.clone(), p);
-            let has_outbound = state
-                .links
-                .get(&dev_id)
-                .and_then(|l| l.outbound.as_ref())
-                .map(|c| c.alive.load(Ordering::SeqCst))
-                .unwrap_or(false);
-            let mut auto = false;
-            if inner.auto_sync.load(Ordering::SeqCst) && !has_outbound {
-                let can = match state.last_auto_connect_ms.get(&dev_id) {
-                    Some(ts) => last_seen - *ts > 2500,
-                    None => true,
-                };
-                if can {
-                    state.last_auto_connect_ms.insert(dev_id.clone(), last_seen);
-                    auto = true;
-                }
-            }
-            should_auto_connect = auto;
-            if auto {
-                let inner2 = inner.clone();
-                thread::spawn(move || {
-                    if inner2.running.load(Ordering::SeqCst) {
-                        inner2.connect_peer_inner(&ip, port);
-                    }
-                });
-            }
-        }
-        inner.emit_peers();
-        let _ = should_auto_connect;
+        let device_name = j.at("device_name").as_str().to_string();
+        let platform = j.at("platform").as_str().to_string();
+        let port = j.at("port").as_i64_or(DEFAULT_SYNC_PORT as i64) as u16;
+        inner.handle_beacon(dev_id, device_name, platform, ip_str, port, now_epoch_ms());
     }
 }
 
@@ -998,17 +1069,29 @@ impl LanSyncManager {
         let mut closed: Vec<Arc<Connection>> = Vec::new();
         {
             let mut state = self.inner.state.lock().unwrap();
-            if let Some(links) = state.links.remove(device_id) {
-                if let Some(o) = links.outbound {
-                    closed.push(o);
+            let key = if state.links.contains_key(device_id) || state.peers.contains_key(device_id)
+            {
+                Some(device_id.to_string())
+            } else {
+                state
+                    .peers
+                    .iter()
+                    .find(|(_, p)| p.device_id == device_id || p.device_name == device_id)
+                    .map(|(k, _)| k.clone())
+            };
+            if let Some(key) = key {
+                if let Some(links) = state.links.remove(&key) {
+                    if let Some(o) = links.outbound {
+                        closed.push(o);
+                    }
+                    if let Some(i) = links.inbound {
+                        closed.push(i);
+                    }
                 }
-                if let Some(i) = links.inbound {
-                    closed.push(i);
+                if let Some(p) = state.peers.get_mut(&key) {
+                    p.connected = false;
+                    p.connection_state = "disconnected".to_string();
                 }
-            }
-            if let Some(p) = state.peers.get_mut(device_id) {
-                p.connected = false;
-                p.connection_state = "disconnected".to_string();
             }
         }
         for c in &closed {
@@ -1131,3 +1214,175 @@ pub fn merge_remote_text(
         remote_id,
     )
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!(
+            "coninote_lan_test_{}_{}_{}",
+            tag,
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        p
+    }
+
+    fn make_manager(dir: &PathBuf, device_name: &str) -> LanSyncManager {
+        let store = Arc::new(NoteStore::new(&dir.to_string_lossy()));
+        assert!(store.init());
+        store.set_device_name(device_name);
+        let mgr = LanSyncManager::new(store, 0);
+        assert!(mgr.start());
+        mgr
+    }
+
+    fn wait_until(timeout_ms: u64, cond: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if cond() {
+                return true;
+            }
+            if start.elapsed().as_millis() as u64 >= timeout_ms {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    #[test]
+    fn test_beacon_merges_same_name_and_updates_latest_address() {
+        let dir = temp_dir("merge");
+        let mgr = make_manager(&dir, "MergeLocal");
+        mgr.inner.handle_beacon(
+            "id-1".to_string(),
+            "PeerX".to_string(),
+            "Windows".to_string(),
+            "127.0.0.1".to_string(),
+            1,
+            now_epoch_ms(),
+        );
+        let peers = mgr.discovered_peers();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].device_name, "PeerX");
+        assert_eq!(peers[0].port, 1);
+
+        mgr.inner.handle_beacon(
+            "id-2".to_string(),
+            "PeerX".to_string(),
+            "Android".to_string(),
+            "127.0.0.1".to_string(),
+            2,
+            now_epoch_ms(),
+        );
+        let peers = mgr.discovered_peers();
+        assert_eq!(peers.len(), 1, "same-name entries must be merged");
+        assert_eq!(peers[0].device_id, "id-2");
+        assert_eq!(peers[0].platform, "Android");
+        assert_eq!(peers[0].port, 2);
+        assert_eq!(peers[0].ip, "127.0.0.1");
+
+        mgr.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_remembered_device_reconnects_and_switches_address() {
+        let dir_a = temp_dir("a");
+        let dir_b = temp_dir("b");
+        let dir_c = temp_dir("c");
+        let mgr_a = make_manager(&dir_a, "LocalAlpha");
+        let mgr_b = make_manager(&dir_b, "PeerRemembered");
+        let port_b = mgr_b.listen_port();
+        let id_b = mgr_b.inner.store.device_id();
+
+        mgr_a.inner.handle_beacon(
+            id_b.clone(),
+            "PeerRemembered".to_string(),
+            "Windows".to_string(),
+            "127.0.0.1".to_string(),
+            port_b,
+            now_epoch_ms(),
+        );
+        assert!(wait_until(4000, || {
+            mgr_a
+                .discovered_peers()
+                .iter()
+                .any(|p| p.device_name == "PeerRemembered" && p.connected)
+        }));
+        assert!(mgr_a
+            .inner
+            .store
+            .known_devices()
+            .iter()
+            .any(|n| n == "PeerRemembered"));
+
+        // Even with auto-sync paused, a remembered device reconnects automatically.
+        mgr_a.set_auto_sync(false);
+
+        // Simulate the same device (same name, new device id + new port).
+        mgr_b.stop();
+        let mgr_c = make_manager(&dir_c, "PeerRemembered");
+        let port_c = mgr_c.listen_port();
+        let id_c = mgr_c.inner.store.device_id();
+        assert_ne!(id_b, id_c);
+        assert_ne!(port_b, port_c);
+
+        mgr_a.inner.handle_beacon(
+            id_c.clone(),
+            "PeerRemembered".to_string(),
+            "Android".to_string(),
+            "127.0.0.1".to_string(),
+            port_c,
+            now_epoch_ms(),
+        );
+        assert!(
+            wait_until(5000, || {
+                let peers = mgr_a.discovered_peers();
+                peers.len() == 1
+                    && peers[0].device_name == "PeerRemembered"
+                    && peers[0].port == port_c
+                    && peers[0].connected
+            }),
+            "expected switch to new address/port, peers={:?}",
+            mgr_a.discovered_peers()
+        );
+        let peers = mgr_a.discovered_peers();
+        assert_eq!(peers.len(), 1);
+        assert!(wait_until(3000, || {
+            mgr_c
+                .discovered_peers()
+                .iter()
+                .any(|p| p.device_name == "LocalAlpha" && p.connected)
+        }));
+
+        mgr_a.stop();
+        mgr_c.stop();
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn test_known_devices_persist_across_store_restart() {
+        let dir = temp_dir("known");
+        {
+            let store = NoteStore::new(&dir.to_string_lossy());
+            assert!(store.init());
+            assert!(store.known_devices().is_empty());
+            assert!(store.remember_device("SavedPeer"));
+            assert!(!store.remember_device("SavedPeer"));
+            assert!(store.is_known_device("SavedPeer"));
+        }
+        {
+            let store = NoteStore::new(&dir.to_string_lossy());
+            assert!(store.init());
+            assert_eq!(store.known_devices(), vec!["SavedPeer".to_string()]);
+            assert!(store.is_known_device("SavedPeer"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+

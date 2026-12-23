@@ -72,6 +72,27 @@ coninote/
 
 ## Build & Run
 
+### 一键构建（build.cmd）
+
+在仓库根目录双击 `build.cmd`（或从任意目录调用），会打开图形化构建器：
+
+- 选择构建目标：`1` = 全部（Windows + Android）、`2` = 仅 Windows、`3` = 仅 Android。
+- 构建前自动检查环境：Rust 工具链与目标、MSVC Build Tools、NSIS、JDK 17+、Gradle 8.9+、Android SDK Command-line Tools、SDK 许可与 SDK 组件（platform 35、build-tools 34+、platform-tools、NDK 27.2.12479018）。
+- 缺失依赖会逐项说明检测结果、用途、自动安装动作、预计耗时与是否需要管理员权限（UAC），确认后自动下载并静默安装。
+- 安装与构建过程显示进度、实时日志，成功后可打开产物目录，失败时保留完整尾部日志。
+
+非交互命令行模式（不会自动安装任何东西）：
+
+```powershell
+.\build.cmd 2 -CheckOnly   # 只检查 Windows 构建所需环境
+.\build.cmd 3 -CheckOnly   # 只检查 Android 构建所需环境
+.\build.cmd 2              # Windows：Release 可执行文件 + 核心测试 + NSIS 安装包（dist\ConiNote-Setup-0.1.0.exe）
+.\build.cmd 3              # Android：assembleDebug（android\app\build\outputs\apk\debug\app-debug.apk）
+.\build.cmd 1              # 全部（先 Windows 后 Android）
+```
+
+详细需求与实现说明见 [docs/build-cmd-requirements.md](docs/build-cmd-requirements.md) 与 [docs/build-cmd-technical-manual.md](docs/build-cmd-technical-manual.md)。
+
 ### Windows (Rust MSVC toolchain)
 
 ```powershell

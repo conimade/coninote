@@ -26,6 +26,7 @@ struct EngineInner {
     ssh: Arc<SshSyncManager>,
     state: Mutex<EngineState>,
     ui_cb: Mutex<Option<UiNotifyCallback>>,
+    preferred_device_name: Option<String>,
 }
 
 impl EngineInner {
@@ -90,6 +91,14 @@ pub struct AppEngine {
 
 impl AppEngine {
     pub fn new(data_dir: &str, lan_port: u16) -> AppEngine {
+        Self::new_with_device_name(data_dir, lan_port, None)
+    }
+
+    pub fn new_with_device_name(
+        data_dir: &str,
+        lan_port: u16,
+        preferred_device_name: Option<&str>,
+    ) -> AppEngine {
         let store = Arc::new(NoteStore::new(data_dir));
         let lan = Arc::new(LanSyncManager::new(store.clone(), lan_port));
         let ssh = Arc::new(SshSyncManager::new(store.clone()));
@@ -105,6 +114,9 @@ impl AppEngine {
                     last_status_msg: "Ready".to_string(),
                 }),
                 ui_cb: Mutex::new(None),
+                preferred_device_name: preferred_device_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
             }),
         }
     }
@@ -130,7 +142,11 @@ impl AppEngine {
     }
 
     pub fn start(&self) -> bool {
-        if !self.inner.store.init() {
+        if !self
+            .inner
+            .store
+            .init_with_device_name(self.inner.preferred_device_name.as_deref())
+        {
             return false;
         }
         self.inner.store.seed_sample_notes_if_empty();

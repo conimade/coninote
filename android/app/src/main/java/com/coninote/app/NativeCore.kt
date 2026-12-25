@@ -9,7 +9,7 @@ object NativeCore {
         System.loadLibrary("coninote_jni")
     }
 
-    external fun initEngine(dataDir: String, listener: NativeEventListener): Boolean
+    external fun initEngine(dataDir: String, listener: NativeEventListener, preferredDeviceName: String): Boolean
 
     // Notes
     external fun listNotesJson(folder: String, query: String): String

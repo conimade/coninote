@@ -257,6 +257,14 @@ impl NoteStore {
     }
 
     pub fn init(&self) -> bool {
+        self.init_with_device_name(None)
+    }
+
+    /// Initialize the store, optionally providing a platform-specific preferred
+    /// device name (for example the Android model name). The preferred name is
+    /// used for new installs and to migrate the legacy generic
+    /// "Android-Device" name, while any custom name chosen by the user is kept.
+    pub fn init_with_device_name(&self, preferred_device_name: Option<&str>) -> bool {
         let notes_dir = self.notes_dir();
         let att_dir = self.attachments_dir();
         let _ = fs::create_dir_all(&notes_dir);
@@ -265,10 +273,20 @@ impl NoteStore {
             let mut inner = self.inner.lock().unwrap();
             self.load_settings_unlocked(&mut inner);
             self.load_known_devices_unlocked(&mut inner);
+            let preferred = preferred_device_name
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
             if inner.device_id.is_empty() {
                 inner.device_id = generate_uuid();
-                inner.device_name = get_default_device_name();
+                inner.device_name = preferred
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(get_default_device_name);
                 self.save_settings_unlocked(&inner);
+            } else if let Some(name) = preferred {
+                if inner.device_name.is_empty() || inner.device_name == "Android-Device" {
+                    inner.device_name = name.to_string();
+                    self.save_settings_unlocked(&inner);
+                }
             }
             if inner.custom_folders.is_empty() {
                 inner.custom_folders = vec![

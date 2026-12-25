@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.Settings
 import android.text.Editable
 import android.text.InputType
 import android.text.Spannable
@@ -131,6 +132,22 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         if (uri != null) importPhotoFromUri(uri)
     }
 
+    private fun preferredDeviceName(): String {
+        val systemName = try {
+            Settings.Global.getString(contentResolver, Settings.Global.DEVICE_NAME)
+        } catch (_: Throwable) {
+            null
+        }
+        val candidates = listOf(systemName, Build.MODEL, Build.DEVICE, Build.PRODUCT)
+        for (candidate in candidates) {
+            val name = candidate?.trim().orEmpty()
+            if (name.isNotEmpty() && !name.equals("Android-Device", ignoreCase = true)) {
+                return name
+            }
+        }
+        return "Android-Device"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -161,7 +178,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         setContentView(rootContainer)
 
         val dataDir = filesDir.resolve("coninote").absolutePath
-        NativeCore.initEngine(dataDir, this)
+        NativeCore.initEngine(dataDir, this, preferredDeviceName())
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

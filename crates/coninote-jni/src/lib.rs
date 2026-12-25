@@ -267,6 +267,7 @@ pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_initEngine(
     _obj: jobject,
     data_dir: jstring,
     listener: jobject,
+    preferred_device_name: jstring,
 ) -> jboolean {
     let mut guard = G_ENGINE.lock().unwrap();
     let old = G_LISTENER.swap(0, Ordering::SeqCst) as jobject;
@@ -280,7 +281,12 @@ pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_initEngine(
         G_LISTENER.store(g as usize, Ordering::SeqCst);
     }
     let dir = jstr_to_utf8(env, data_dir);
-    let engine = AppEngine::new(&dir, DEFAULT_SYNC_PORT);
+    let preferred_name = jstr_to_utf8(env, preferred_device_name);
+    let engine = AppEngine::new_with_device_name(
+        &dir,
+        DEFAULT_SYNC_PORT,
+        Some(preferred_name.as_str()),
+    );
     engine.set_ui_callback(Some(std::sync::Arc::new(|event_type: &str, payload: &str| {
         unsafe { notify_kotlin(event_type, payload) };
     })));

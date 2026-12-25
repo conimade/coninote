@@ -16,6 +16,8 @@ use std::time::Duration;
 pub const DISCOVERY_PORT: u16 = 48320;
 pub const DEFAULT_SYNC_PORT: u16 = 48321;
 pub const MULTICAST_GROUP: &str = "239.255.42.99";
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const TCP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub type PeersCallback = Arc<dyn Fn(Vec<PeerInfo>) + Send + Sync>;
 pub type NoteChangedCallback = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -59,6 +61,11 @@ struct Connection {
 
 impl Connection {
     fn new(stream: TcpStream, ip: String, port: u16, outbound: bool) -> Connection {
+        // Never let a dead or stalled peer block a writer forever: a blocking send
+        // (previously possible on the UI thread during Sync Now / broadcasts) would
+        // freeze the whole desktop app.
+        let _ = stream.set_write_timeout(Some(TCP_WRITE_TIMEOUT));
+        let _ = stream.set_nodelay(true);
         Connection {
             stream: Mutex::new(Some(Arc::new(stream))),
             device_id: Mutex::new(String::new()),
@@ -125,7 +132,9 @@ fn send_json_frame(conn: &Arc<Connection>, json_str: &str) {
     let mut w: &TcpStream = &stream;
     let ok = w.write_all(&len).is_ok() && w.write_all(json_str.as_bytes()).is_ok();
     if !ok {
-        conn.alive.store(false, Ordering::SeqCst);
+        // A timed-out/failed write may have left a partial frame on the wire, so
+        // drop the connection instead of trying to keep using it.
+        close_connection(conn);
     }
 }
 
@@ -173,6 +182,7 @@ struct LanInner {
     listen_port: AtomicU16,
     running: AtomicBool,
     auto_sync: AtomicBool,
+    discovery_enabled: AtomicBool,
     listener: Mutex<Option<Arc<TcpListener>>>,
     udp_sock: Mutex<Option<Arc<UdpSocket>>>,
     beacon_thread: Mutex<Option<JoinHandle<()>>>,
@@ -301,26 +311,31 @@ impl LanInner {
     }
 
     fn send_attachment_data(&self, conn: &Arc<Connection>, note_id: &str, name: &str) {
-        if let Some(bytes) = self.store.read_attachment_bytes(name) {
-            if bytes.is_empty() {
+        // Attachment frames can be several megabytes. Send them from a worker
+        // thread so the connection reader thread never blocks on a large write;
+        // otherwise two peers sending attachments at the same time could both
+        // fill their socket buffers while neither is reading, stalling sync until
+        // the write timeout closes the connection.
+        let conn = conn.clone();
+        let note_id = note_id.to_string();
+        let name = name.to_string();
+        let store = self.store.clone();
+        thread::spawn(move || {
+            if !conn.alive.load(Ordering::SeqCst) {
                 return;
             }
-            let mut msg = Json::object();
-            msg["type"] = Json::from("attachment_data");
-            msg["note_id"] = Json::from(note_id);
-            msg["name"] = Json::from(name);
-            msg["data"] = Json::from(hex_encode(&bytes).as_str());
-            send_json_frame(conn, &msg.dump());
-        }
-    }
-
-    fn send_note_attachments(&self, conn: &Arc<Connection>, note_id: &str) {
-        if let Some(n) = self.store.get_note(note_id) {
-            let names = crate::note::extract_attachments(&n.body);
-            for name in names {
-                self.send_attachment_data(conn, &n.id, &name);
+            if let Some(bytes) = store.read_attachment_bytes(&name) {
+                if bytes.is_empty() {
+                    return;
+                }
+                let mut msg = Json::object();
+                msg["type"] = Json::from("attachment_data");
+                msg["note_id"] = Json::from(note_id.as_str());
+                msg["name"] = Json::from(name.as_str());
+                msg["data"] = Json::from(hex_encode(&bytes).as_str());
+                send_json_frame(&conn, &msg.dump());
             }
-        }
+        });
     }
 
     fn request_missing_attachments(&self, conn: &Arc<Connection>, note_id: &str) {
@@ -343,7 +358,8 @@ impl LanInner {
         let (parsed, _) = Json::parse(&note_to_json_str(note));
         snap["note"] = parsed;
         send_json_frame(conn, &snap.dump());
-        self.send_note_attachments(conn, &note.id);
+        // The receiver requests any attachments it is missing after handling the
+        // snapshot; do not proactively push every attachment on every snapshot.
     }
 
     fn broadcast_json(&self, json_str: &str, exclude_device_id: &str) {
@@ -367,7 +383,7 @@ impl LanInner {
         }
     }
 
-    fn trigger_sync_all(&self) {
+    fn trigger_sync_all(self: &Arc<Self>) {
         let targets: Vec<Arc<Connection>> = {
             let state = self.state.lock().unwrap();
             let mut targets = Vec::new();
@@ -380,9 +396,20 @@ impl LanInner {
             }
             targets
         };
-        for c in &targets {
-            self.send_note_list(c);
+        if targets.is_empty() {
+            return;
         }
+        // Do network I/O off the caller's thread (the Windows UI calls this from
+        // the Sync Now / Automatic Sync menu commands).
+        let inner = self.clone();
+        thread::spawn(move || {
+            for c in &targets {
+                if !inner.running.load(Ordering::SeqCst) {
+                    break;
+                }
+                inner.send_note_list(c);
+            }
+        });
     }
 
     fn connect_peer_inner(self: &Arc<Self>, ip: &str, port: u16) -> bool {
@@ -396,7 +423,7 @@ impl LanInner {
                 }
             }
         };
-        let stream = match TcpStream::connect(addr) {
+        let stream = match TcpStream::connect_timeout(&addr, TCP_CONNECT_TIMEOUT) {
             Ok(s) => s,
             Err(_) => return false,
         };
@@ -599,9 +626,10 @@ impl LanInner {
                         } else if local.lamport_clock > remote_clk {
                             self.send_snapshot_to(conn, &local);
                         } else {
-                            // Same note version: exchange any attachments either side is missing
-                            // (also picks up images for notes synced before attachment sync existed).
-                            self.send_note_attachments(conn, &local.id);
+                            // Same note version: each side requests the attachments it is
+                            // missing (also picks up images for notes synced before
+                            // attachment sync existed). Do not push all attachments
+                            // proactively on every handshake/reconnect.
                             self.request_missing_attachments(conn, &local.id);
                         }
                     }
@@ -724,7 +752,7 @@ fn handle_connection(inner: Arc<LanInner>, conn: Arc<Connection>) {
             break;
         }
         let len = u32::from_be_bytes(len_buf);
-        if len == 0 || len > 16 * 1024 * 1024 {
+        if len == 0 || len > 64 * 1024 * 1024 {
             break;
         }
         let mut buf = vec![0u8; len as usize];
@@ -897,6 +925,7 @@ impl LanSyncManager {
                 listen_port: AtomicU16::new(listen_port),
                 running: AtomicBool::new(false),
                 auto_sync: AtomicBool::new(true),
+                discovery_enabled: AtomicBool::new(true),
                 listener: Mutex::new(None),
                 udp_sock: Mutex::new(None),
                 beacon_thread: Mutex::new(None),
@@ -918,10 +947,18 @@ impl LanSyncManager {
         *self.inner.callbacks.lock().unwrap() = cb;
     }
 
+    /// Enable or disable UDP LAN discovery broadcasts. Tests disable this so
+    /// their temporary engines never announce themselves to real devices on the
+    /// LAN or connect to them.
+    pub fn set_discovery_enabled(&self, enabled: bool) {
+        self.inner.discovery_enabled.store(enabled, Ordering::SeqCst);
+    }
+
     pub fn start(&self) -> bool {
         if self.inner.running.swap(true, Ordering::SeqCst) {
             return true;
         }
+        let discovery = self.inner.discovery_enabled.load(Ordering::SeqCst);
         let requested = self.inner.listen_port.load(Ordering::SeqCst);
         let listener = match TcpListener::bind(("0.0.0.0", requested)) {
             Ok(l) => l,
@@ -939,25 +976,29 @@ impl LanSyncManager {
         let _ = listener.set_nonblocking(true);
         *self.inner.listener.lock().unwrap() = Some(Arc::new(listener));
 
-        if let Ok(udp) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
-            let _ = udp.set_broadcast(true);
-            let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
-            let _ = udp.join_multicast_v4(
-                &Ipv4Addr::new(239, 255, 42, 99),
-                &Ipv4Addr::new(0, 0, 0, 0),
-            );
-            *self.inner.udp_sock.lock().unwrap() = Some(Arc::new(udp));
+        if discovery {
+            if let Ok(udp) = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT)) {
+                let _ = udp.set_broadcast(true);
+                let _ = udp.set_read_timeout(Some(Duration::from_millis(500)));
+                let _ = udp.join_multicast_v4(
+                    &Ipv4Addr::new(239, 255, 42, 99),
+                    &Ipv4Addr::new(0, 0, 0, 0),
+                );
+                *self.inner.udp_sock.lock().unwrap() = Some(Arc::new(udp));
+            }
         }
 
         let inner = self.inner.clone();
         let h = thread::spawn(move || accept_loop(inner));
         *self.inner.accept_thread.lock().unwrap() = Some(h);
-        let inner = self.inner.clone();
-        let h = thread::spawn(move || udp_listen_loop(inner));
-        *self.inner.udp_listen_thread.lock().unwrap() = Some(h);
-        let inner = self.inner.clone();
-        let h = thread::spawn(move || beacon_loop(inner));
-        *self.inner.beacon_thread.lock().unwrap() = Some(h);
+        if discovery {
+            let inner = self.inner.clone();
+            let h = thread::spawn(move || udp_listen_loop(inner));
+            *self.inner.udp_listen_thread.lock().unwrap() = Some(h);
+            let inner = self.inner.clone();
+            let h = thread::spawn(move || beacon_loop(inner));
+            *self.inner.beacon_thread.lock().unwrap() = Some(h);
+        }
 
         self.inner.emit_status(&format!(
             "LAN discovery active on port {}",
@@ -1235,6 +1276,7 @@ mod tests {
         assert!(store.init());
         store.set_device_name(device_name);
         let mgr = LanSyncManager::new(store, 0);
+        mgr.set_discovery_enabled(false);
         assert!(mgr.start());
         mgr
     }
@@ -1330,27 +1372,39 @@ mod tests {
         assert_ne!(id_b, id_c);
         assert_ne!(port_b, port_c);
 
+        // Advance the timestamp past the auto-reconnect throttle so the test is
+        // deterministic even when the old socket has already been marked dead.
         mgr_a.inner.handle_beacon(
             id_c.clone(),
             "PeerRemembered".to_string(),
             "Android".to_string(),
             "127.0.0.1".to_string(),
             port_c,
-            now_epoch_ms(),
+            now_epoch_ms() + 3000,
         );
+        // Real devices on the LAN may also be discovered while this test runs, so
+        // only inspect the peer this test is about instead of requiring it to be
+        // the sole entry.
         assert!(
             wait_until(5000, || {
                 let peers = mgr_a.discovered_peers();
-                peers.len() == 1
-                    && peers[0].device_name == "PeerRemembered"
-                    && peers[0].port == port_c
-                    && peers[0].connected
+                let matches: Vec<_> = peers
+                    .iter()
+                    .filter(|p| p.device_name == "PeerRemembered")
+                    .collect();
+                matches.len() == 1 && matches[0].port == port_c && matches[0].connected
             }),
             "expected switch to new address/port, peers={:?}",
             mgr_a.discovered_peers()
         );
         let peers = mgr_a.discovered_peers();
-        assert_eq!(peers.len(), 1);
+        assert_eq!(
+            peers
+                .iter()
+                .filter(|p| p.device_name == "PeerRemembered")
+                .count(),
+            1
+        );
         assert!(wait_until(3000, || {
             mgr_c
                 .discovered_peers()
@@ -1363,6 +1417,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&dir_c);
+    }
+
+    #[test]
+    fn test_trigger_sync_all_does_not_block_on_stalled_peer() {
+        let dir = temp_dir("stalled");
+        let mgr = make_manager(&dir, "StalledLocal");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let hold = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            ready_tx.send(()).unwrap();
+            // Deliberately never read: the peer's receive window fills up.
+            thread::sleep(Duration::from_secs(2));
+            drop(stream);
+        });
+        assert!(mgr.connect_peer("127.0.0.1", port));
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // Fill the TCP send buffer from a background thread so the connection's
+        // send mutex is held by a blocked write.
+        let inner = mgr.inner.clone();
+        let writer = thread::spawn(move || {
+            inner.broadcast_json(&"y".repeat(4 * 1024 * 1024), "");
+        });
+        thread::sleep(Duration::from_millis(200));
+
+        let start = std::time::Instant::now();
+        mgr.trigger_sync_all();
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "trigger_sync_all must not block the UI thread, took {:?}",
+            elapsed
+        );
+
+        mgr.stop();
+        let _ = writer.join();
+        let _ = hold.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -209,6 +209,8 @@ fn test_realtime_tcp_sync_between_two_engines() {
 
     let win_app = AppEngine::new(&dir_a.to_string_lossy(), 0);
     let android_app = AppEngine::new(&dir_b.to_string_lossy(), 0);
+    win_app.lan().set_discovery_enabled(false);
+    android_app.lan().set_discovery_enabled(false);
     assert!(win_app.start());
     assert!(android_app.start());
 
@@ -371,6 +373,8 @@ fn test_lan_sync_transfers_attachments() {
     let _ = std::fs::remove_dir_all(&dir_b);
     let app_a = AppEngine::new(&dir_a.to_string_lossy(), 0);
     let app_b = AppEngine::new(&dir_b.to_string_lossy(), 0);
+    app_a.lan().set_discovery_enabled(false);
+    app_b.lan().set_discovery_enabled(false);
     assert!(app_a.start());
     assert!(app_b.start());
     let port_b = app_b.lan().listen_port();
@@ -404,6 +408,56 @@ fn test_lan_sync_transfers_attachments() {
         }
     }
     assert!(got2, "attachment from second device did not sync");
+    app_a.stop();
+    app_b.stop();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
+#[test]
+fn test_lan_sync_same_clock_large_attachment_does_not_stall() {
+    fn wait_until(timeout_ms: u64, cond: impl Fn() -> bool) -> bool {
+        let start = std::time::Instant::now();
+        loop {
+            if cond() {
+                return true;
+            }
+            if start.elapsed().as_millis() as u64 >= timeout_ms {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+    let suffix = format!("{}_{}", std::process::id(), coninote_core::now_epoch_ms());
+    let dir_a = std::env::temp_dir().join(format!("coninote_big_att_a_{}", suffix));
+    let dir_b = std::env::temp_dir().join(format!("coninote_big_att_b_{}", suffix));
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+    let app_a = AppEngine::new_with_device_name(&dir_a.to_string_lossy(), 0, Some("BigAttA"));
+    let app_b = AppEngine::new_with_device_name(&dir_b.to_string_lossy(), 0, Some("BigAttB"));
+    app_a.lan().set_discovery_enabled(false);
+    app_b.lan().set_discovery_enabled(false);
+    assert!(app_a.start());
+    assert!(app_b.start());
+
+    let bytes: Vec<u8> = vec![7u8; 2 * 1024 * 1024];
+    assert!(app_a.store().write_attachment_bytes("big.bin", &bytes));
+    assert!(app_b.store().write_attachment_bytes("big.bin", &bytes));
+    let n = app_a.create_note("Notes", "Big Att", "# Big Att\n\n![b](attachments/big.bin)");
+    assert!(app_b.store().save_note(&n, false));
+
+    let port_b = app_b.lan().listen_port();
+    assert!(app_a.connect_peer("127.0.0.1", port_b));
+
+    // Give both peers time to exchange note lists (same-clock note with a large
+    // attachment). Before the fix both readers blocked writing attachment_data
+    // simultaneously and the connection was torn down after the write timeout.
+    std::thread::sleep(std::time::Duration::from_millis(1000));
+    let created = app_a.create_note("Work", "After Big", "# After Big\n\nhello");
+    assert!(
+        wait_until(5000, || app_b.store().get_note(&created.id).is_some()),
+        "sync stalled after exchanging a large attachment"
+    );
     app_a.stop();
     app_b.stop();
     let _ = std::fs::remove_dir_all(&dir_a);

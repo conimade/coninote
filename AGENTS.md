@@ -8,6 +8,14 @@
 > `239.255.42.99:48320` + TCP 长度前缀 JSON `48321`）与 SSH 远程 Linux 目录同步。
 > 用户数据以人类可读的 YAML-frontmatter Markdown 文件持久化。
 
+
+
+## Windows Shell Rules
+- Current OS is Windows , You can use ( `pwsh.exe`), if failed, then `powershell.exe`. Never generate Linux/POSIX commands (`grep`, `sed`, `awk`, `cat`, `head`, `tail`, `ls -la`, `rm -rf`, `export`, `which`).
+- Prefer OpenCode built-in tools (`read`, `edit`, `write`, `glob`, `grep`) for file reading and searching instead of shell commands.
+- When shell commands are needed, use native PowerShell cmdlets (`Get-Content`, `Select-String`, `Get-ChildItem`, `Remove-Item -Recurse -Force`, `$env:VAR=...`).
+
+
 ---
 
 ## 1. 执行纪律与防死循环规范（Execution Rules）

@@ -70,6 +70,9 @@ pub struct Fonts {
     pub mono: Font,
     pub math: Font,
     pub date: Font,
+    /// Cached GDI+ fonts created for explicit `[size=N]` inline runs.
+    /// Tuple: (family kind, size, style, font).
+    pub sized: Vec<(u8, i32, i32, Font)>,
 }
 impl Fonts {
     pub const fn new() -> Fonts {
@@ -82,6 +85,7 @@ impl Fonts {
             body_i: std::ptr::null_mut(), body_bi: std::ptr::null_mut(),
             mono: std::ptr::null_mut(), math: std::ptr::null_mut(),
             date: std::ptr::null_mut(),
+            sized: Vec::new(),
         }
     }
 }

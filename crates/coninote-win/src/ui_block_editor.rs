@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DefWindowProcW, DestroyMenu, GetClientRect, KillTimer,
     MoveWindow, SetTimer, TrackPopupMenu, DLGC_WANTALLKEYS, DLGC_WANTARROWS, DLGC_WANTCHARS,
-    DLGC_WANTTAB, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    DLGC_WANTTAB, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
     TPM_TOPALIGN, WHEEL_DELTA, WM_CAPTURECHANGED, WM_CHAR, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
     WM_ERASEBKGND, WM_GETDLGCODE, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
@@ -72,7 +72,7 @@ const IF_TAG: u16 = 64;
 const IF_MATH: u16 = 128;
 const IF_IMAGE: u16 = 256;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct CharStyle {
     flags: u16,
     link: i32,
@@ -350,6 +350,47 @@ fn font_for(base: FK, flags: u16) -> Font {
     }
 }
 
+/// Font for a character style; honours explicit `[size=N]` inline runs.
+fn font_for_style(base: FK, cs: &CharStyle) -> Font {
+    let f = font_for(base, cs.flags);
+    if cs.font_size <= 0 {
+        return f;
+    }
+    let kind: u8 = if cs.flags & IF_MATH != 0 {
+        3
+    } else if cs.flags & IF_CODE != 0 {
+        2
+    } else {
+        match base {
+            FK::H1 | FK::Title | FK::H2 | FK::H3 => 1,
+            _ => 0,
+        }
+    };
+    let style = match base {
+        FK::H1 | FK::Title | FK::H2 | FK::H3 => {
+            if cs.flags & (IF_BOLD | IF_ITALIC) != 0 {
+                crate::gdi::FONT_STYLE_BOLD_ITALIC
+            } else {
+                crate::gdi::FONT_STYLE_REGULAR
+            }
+        }
+        _ => {
+            let bold = cs.flags & IF_BOLD != 0 || matches!(base, FK::BodyBold);
+            let italic = cs.flags & IF_ITALIC != 0;
+            if bold && italic {
+                crate::gdi::FONT_STYLE_BOLD_ITALIC
+            } else if bold {
+                crate::gdi::FONT_STYLE_BOLD
+            } else if italic {
+                crate::gdi::FONT_STYLE_ITALIC
+            } else {
+                crate::gdi::FONT_STYLE_REGULAR
+            }
+        }
+    };
+    crate::ui_common::sized_font(kind, cs.font_size, style)
+}
+
 fn measure_str(gr: &Graphics, s: &[u16], f: Font) -> f32 {
     if s.is_empty() || f.is_null() {
         return 0.0;
@@ -383,9 +424,9 @@ fn measure_range(gr: &Graphics, st: &StyledText, a: i32, b: i32, base: FK) -> f3
     let mut total = 0.0f32;
     let mut i = a;
     while i < b {
-        let f = font_for(base, st.st[i as usize].flags);
+        let f = font_for_style(base, &st.st[i as usize]);
         let mut j = i + 1;
-        while j < b && font_for(base, st.st[j as usize].flags) == f {
+        while j < b && font_for_style(base, &st.st[j as usize]) == f {
             j += 1;
         }
         total += measure_str(gr, &st.text[i as usize..j as usize], f);
@@ -436,14 +477,14 @@ fn build_text_layout(gr: &Graphics, st: &StyledText, maxw: f32, base: FK, line_h
         }
         let space = c == 32 || c == 9;
         let mut j = i + 1;
-        let f = font_for(base, st.st[i as usize].flags);
+        let f = font_for_style(base, &st.st[i as usize]);
         if !space && !is_cjk_wide(c) {
             while j < n {
                 let d = t[j as usize];
                 if d == 10 || d == 32 || d == 9 || is_cjk_wide(d) {
                     break;
                 }
-                if font_for(base, st.st[j as usize].flags) != f {
+                if font_for_style(base, &st.st[j as usize]) != f {
                     break;
                 }
                 j += 1;
@@ -476,7 +517,7 @@ fn build_text_layout(gr: &Graphics, st: &StyledText, maxw: f32, base: FK, line_h
                 let cw = measure_str(
                     gr,
                     &t[k as usize..k as usize + 1],
-                    font_for(base, st.st[k as usize].flags),
+                    font_for_style(base, &st.st[k as usize]),
                 );
                 if x > 0.0 && x + cw > maxw + 0.5 {
                     out.lines.push(TextLine {
@@ -1130,6 +1171,10 @@ fn build_text_block_layout(l: &mut BlockLayout, b: &Block, gr: &Graphics, active
     };
     l.base = base_for_type(b.block_type);
     l.line_h = line_h_for_type(b.block_type);
+    let max_size = l.styled.st.iter().map(|s| s.font_size).max().unwrap_or(0);
+    if max_size > 0 {
+        l.line_h = l.line_h.max(crate::ui_common::SF(max_size as f32 * 1.45 + 6.0));
+    }
     let (top, bottom, gap) = block_pads(b.block_type);
     l.top_pad = top;
     l.bottom_pad = bottom;
@@ -1734,30 +1779,45 @@ fn draw_styled_text(
 
         let mut i = ln.start;
         while i < ln.end {
-            let f = font_for(base, st.st[i as usize].flags);
-            let deco = st.st[i as usize].flags
-                & (IF_LINK | IF_CODE | IF_STRIKE | IF_WIKI | IF_TAG | IF_IMAGE);
+            let c0 = &st.st[i as usize];
+            let f = font_for_style(base, c0);
+            let deco_mask = IF_LINK | IF_CODE | IF_STRIKE | IF_WIKI | IF_TAG | IF_IMAGE;
+            let deco = c0.flags & deco_mask;
             let mut j = i + 1;
             while j < ln.end {
-                let fj = font_for(base, st.st[j as usize].flags);
-                let dj = st.st[j as usize].flags
-                    & (IF_LINK | IF_CODE | IF_STRIKE | IF_WIKI | IF_TAG | IF_IMAGE);
-                if fj != f || dj != deco {
+                let cj = &st.st[j as usize];
+                let fj = font_for_style(base, cj);
+                let dj = cj.flags & deco_mask;
+                if fj != f
+                    || dj != deco
+                    || cj.color != c0.color
+                    || cj.bg != c0.bg
+                    || cj.font_size != c0.font_size
+                {
                     break;
                 }
                 j += 1;
             }
             let x = line_x + measure_range(gr, st, ln.start, i, base);
             let w = measure_range(gr, st, i, j, base);
-            let flags = st.st[i as usize].flags;
-            let mut tc = color;
-            if deco & (IF_LINK | IF_WIKI | IF_TAG) != 0 {
-                tc = col::GOLD;
+            let flags = c0.flags;
+            let mut tc = if c0.color != 0 { Color(c0.color) } else { color };
+            if c0.color == 0 {
+                if deco & (IF_LINK | IF_WIKI | IF_TAG) != 0 {
+                    tc = col::GOLD;
+                }
+                if deco & IF_IMAGE != 0 {
+                    tc = col::TEXT2;
+                }
             }
-            if deco & IF_IMAGE != 0 {
-                tc = col::TEXT2;
-            }
-            if deco & IF_CODE != 0 {
+            if c0.bg != 0 {
+                fill_round(
+                    gr,
+                    &RectF::new(x - SF(1.0), line_y + SF(2.0), w + SF(2.0), line_h - SF(5.0)),
+                    SF(3.0),
+                    Color(c0.bg),
+                );
+            } else if deco & IF_CODE != 0 {
                 fill_round(
                     gr,
                     &RectF::new(x - SF(2.0), line_y + SF(3.0), w + SF(4.0), line_h - SF(8.0)),
@@ -1772,13 +1832,15 @@ fn draw_styled_text(
                     col::IMAGE_BG,
                 );
             }
+            let fh = if !f.is_null() { font_height(f, gr) } else { base_h };
+            let yoff_run = ((line_h - fh) * 0.45).max(0.0);
             let br = SolidBrush::new(tc);
             let sub = from_utf16(&text[i as usize..j as usize]);
             if !sub.is_empty() && !f.is_null() {
                 gr.draw_string(
                     &sub,
                     f,
-                    &RectF::new(x, line_y + yoff, 20000.0, line_h * 2.0),
+                    &RectF::new(x, line_y + yoff_run, 20000.0, line_h * 2.0),
                     &fmt,
                     &br,
                 );
@@ -1788,9 +1850,9 @@ fn draw_styled_text(
                 gr.draw_line(
                     &pen,
                     x,
-                    line_y + yoff + base_h * 0.55,
+                    line_y + yoff_run + fh * 0.55,
                     x + w,
-                    line_y + yoff + base_h * 0.55,
+                    line_y + yoff_run + fh * 0.55,
                 );
             }
             i = j;
@@ -4127,19 +4189,75 @@ fn inline_target_ok() -> bool {
     false
 }
 
-fn toggle_char_style(kind: &str) {
+/// Apply a character-style mutation to a cross-block document selection.
+/// Mirrors Android's `forEachDocSelectionRange`: each formattable text block
+/// is styled independently while keeping the selection intact.
+fn apply_doc_selection_style(apply: &dyn Fn(&mut StyledText, usize, usize)) -> bool {
+    let Some((a, b)) = doc_sel_range() else {
+        return false;
+    };
+    sync_buf_to_doc();
+    let count = ed().doc.blocks.len() as i32;
+    let start_b = a.block.max(0);
+    let end_b = b.block.min(count - 1);
+    if start_b > end_b || count <= 0 {
+        return false;
+    }
+    let mut changed = false;
+    for bi in start_b..=end_b {
+        let idx = bi as usize;
+        if !is_text_block(ed().doc.blocks[idx].block_type) {
+            continue;
+        }
+        let len = block_plain_u16(bi).len();
+        let from = (if a.block == bi { a.pos } else { 0 }).max(0) as usize;
+        let to = (if b.block == bi { b.pos } else { len as i32 }).max(0) as usize;
+        let from = from.min(len);
+        let to = to.min(len);
+        if to <= from {
+            continue;
+        }
+        let mut st = styled_from_markdown(&ed().doc.blocks[idx].text);
+        if st.text.len() != len {
+            continue;
+        }
+        apply(&mut st, from, to);
+        let md = styled_to_markdown(&st);
+        if md != ed().doc.blocks[idx].text && ed().doc.set_text(idx, &md) {
+            changed = true;
+        }
+    }
+    if changed {
+        load_buf_from_doc();
+        invalidate_all_layouts();
+        crate::ui_mark_dirty();
+        ensure_caret_visible();
+        invalidate_editor();
+    }
+    changed
+}
+
+fn apply_selection_style(apply: &dyn Fn(&mut StyledText, usize, usize)) -> bool {
+    if ed().doc_sel.is_some() {
+        return apply_doc_selection_style(apply);
+    }
     if !inline_target_ok() {
-        return;
+        return false;
     }
-    let n = ed().buf.text.len() as i32;
-    let a = ed().anchor.min(ed().caret);
-    let b = ed().anchor.max(ed().caret);
-    let a = a.max(0).min(n);
-    let b = b.max(a).min(n);
+    let n = ed().buf.text.len();
+    let a = ed().anchor.min(ed().caret).max(0).min(n as i32) as usize;
+    let b = ed().anchor.max(ed().caret).max(a as i32).min(n as i32) as usize;
     if b <= a {
-        return;
+        return false;
     }
-    let (a, b) = (a as usize, b as usize);
+    apply(&mut ed().buf, a, b);
+    commit_current_edit();
+    ensure_caret_visible();
+    invalidate_editor();
+    true
+}
+
+fn toggle_char_style(kind: &str) {
     let bit: u16 = match kind {
         "bold" => IF_BOLD,
         "italic" => IF_ITALIC,
@@ -4147,23 +4265,47 @@ fn toggle_char_style(kind: &str) {
         "code" | "inlinecode" | "inline_code" | "code_inline" => IF_CODE,
         _ => return,
     };
-    let mut all = true;
-    for i in a..b {
-        if ed().buf.st[i].flags & bit == 0 {
-            all = false;
-            break;
+    apply_selection_style(&|st, a, b| {
+        let mut all = true;
+        for i in a..b {
+            if st.st[i].flags & bit == 0 {
+                all = false;
+                break;
+            }
         }
-    }
-    for i in a..b {
-        if all {
-            ed().buf.st[i].flags &= !bit;
-        } else {
-            ed().buf.st[i].flags |= bit;
+        for i in a..b {
+            if all {
+                st.st[i].flags &= !bit;
+            } else {
+                st.st[i].flags |= bit;
+            }
         }
-    }
-    commit_current_edit();
-    ensure_caret_visible();
-    invalidate_editor();
+    });
+}
+
+fn set_selection_font_size(size: i32) {
+    let size = if size > 0 { size.clamp(8, 96) } else { 0 };
+    apply_selection_style(&|st, a, b| {
+        for i in a..b {
+            st.st[i].font_size = size;
+        }
+    });
+}
+
+fn set_selection_text_color(color: u32) {
+    apply_selection_style(&|st, a, b| {
+        for i in a..b {
+            st.st[i].color = color;
+        }
+    });
+}
+
+fn set_selection_bg_color(color: u32) {
+    apply_selection_style(&|st, a, b| {
+        for i in a..b {
+            st.st[i].bg = color;
+        }
+    });
 }
 
 fn prompt_link_op() {
@@ -5273,8 +5415,174 @@ fn do_copy() {
     }
 }
 
+/// Slice a block's markdown to the plain-text UTF-16 range [from, to).
+fn block_slice_md(idx: usize, from: usize, to: usize) -> String {
+    let b = &ed().doc.blocks[idx];
+    let len = block_plain_u16(idx as i32).len();
+    let a = from.min(len);
+    let z = to.min(len).max(a);
+    match b.block_type {
+        BlockType::Code | BlockType::Math | BlockType::Image => {
+            let w = to_utf16(&b.text);
+            wide_to_utf8(&w[a.min(w.len())..z.min(w.len())])
+        }
+        BlockType::Table | BlockType::Divider => String::new(),
+        _ => {
+            let st = styled_from_markdown(&b.text);
+            if st.text.len() != len {
+                return String::new();
+            }
+            styled_to_markdown(&styled_slice(&st, a as i32, z as i32))
+        }
+    }
+}
+
+fn is_atomic_block(t: BlockType) -> bool {
+    !is_text_block(t)
+}
+
+/// Delete a cross-block document selection (title + body / multiple blocks),
+/// returning the caret point where the deleted content used to start.
+fn delete_doc_selection() -> Option<DocPoint> {
+    let (a, b) = doc_sel_range()?;
+    sync_buf_to_doc();
+    let count = ed().doc.blocks.len() as i32;
+    if a.block < 0 && b.block < 0 {
+        let mut t = to_utf16(&ed().doc.title);
+        let from = a.pos.max(0).min(t.len() as i32) as usize;
+        let to = b.pos.max(a.pos).min(t.len() as i32) as usize;
+        t.drain(from..to);
+        ed().doc.set_title(&wide_to_utf8(&t));
+        let point = DocPoint { block: -1, pos: from as i32 };
+        ed().doc_sel = None;
+        ed().target = TARGET_NONE;
+        ed().buf = StyledText::default();
+        invalidate_title();
+        crate::ui_mark_dirty();
+        invalidate_editor();
+        return Some(point);
+    }
+    if a.block < 0 {
+        let mut t = to_utf16(&ed().doc.title);
+        let from = a.pos.max(0).min(t.len() as i32) as usize;
+        t.truncate(from);
+        ed().doc.set_title(&wide_to_utf8(&t));
+        invalidate_title();
+    }
+    let start_b = a.block.max(0);
+    let end_b = b.block.min(count - 1);
+    let point = if start_b > end_b || count <= 0 {
+        DocPoint { block: -1, pos: to_utf16(&ed().doc.title).len() as i32 }
+    } else if start_b == end_b {
+        let idx = start_b as usize;
+        if is_atomic_block(ed().doc.blocks[idx].block_type) {
+            ed().doc.remove_block(idx);
+            DocPoint { block: start_b, pos: 0 }
+        } else {
+            let len = block_plain_u16(start_b).len();
+            let from = a.pos.max(0).min(len as i32) as usize;
+            let to = b.pos.max(a.pos).min(len as i32) as usize;
+            let md = block_slice_md(idx, 0, from) + &block_slice_md(idx, to, len);
+            ed().doc.set_text(idx, &md);
+            DocPoint { block: start_b, pos: from as i32 }
+        }
+    } else {
+        let sb = start_b as usize;
+        let eb = end_b as usize;
+        let start_atomic = is_atomic_block(ed().doc.blocks[sb].block_type);
+        let end_atomic = is_atomic_block(ed().doc.blocks[eb].block_type);
+        let prefix = if start_atomic {
+            String::new()
+        } else {
+            block_slice_md(sb, 0, a.pos.max(0) as usize)
+        };
+        let suffix = if end_atomic {
+            String::new()
+        } else {
+            let len = block_plain_u16(end_b).len();
+            block_slice_md(eb, b.pos.max(0) as usize, len)
+        };
+        let prefix_len = to_utf16(&prefix).len() as i32;
+        if !start_atomic && !end_atomic {
+            ed().doc.set_text(sb, &(prefix + &suffix));
+            for i in (sb + 1..=eb).rev() {
+                ed().doc.remove_block(i);
+            }
+            DocPoint { block: start_b, pos: prefix_len }
+        } else if !start_atomic {
+            ed().doc.set_text(sb, &prefix);
+            for i in (sb + 1..=eb).rev() {
+                ed().doc.remove_block(i);
+            }
+            DocPoint { block: start_b, pos: prefix_len }
+        } else if !end_atomic {
+            ed().doc.set_text(eb, &suffix);
+            for i in (sb..eb).rev() {
+                ed().doc.remove_block(i);
+            }
+            DocPoint { block: start_b, pos: 0 }
+        } else {
+            for i in (sb..=eb).rev() {
+                ed().doc.remove_block(i);
+            }
+            DocPoint { block: start_b, pos: 0 }
+        }
+    };
+    if ed().doc.blocks.is_empty() {
+        ed().doc.insert_block(0, BlockType::Paragraph, "");
+    }
+    ed().doc_sel = None;
+    ed().target = TARGET_NONE;
+    ed().selected_block = false;
+    ed().buf = StyledText::default();
+    invalidate_all_layouts();
+    make_dirty_after_structural_change();
+    invalidate_editor();
+    Some(point)
+}
+
+fn focus_doc_point(pt: DocPoint) {
+    let len = block_plain_u16(pt.block).len() as i32;
+    let pos = pt.pos.max(0).min(len);
+    if pt.block < 0 {
+        focus_title_impl(false);
+        ed().anchor = pos;
+        ed().caret = pos;
+        invalidate_editor();
+        return;
+    }
+    let idx = pt.block as usize;
+    if idx >= ed().doc.blocks.len() {
+        focus_end_of_doc();
+        return;
+    }
+    let bt = ed().doc.blocks[idx].block_type;
+    if is_text_block(bt) {
+        focus_block_impl(idx, pos);
+    } else {
+        let next = find_editable_after(idx);
+        let prev = find_editable_before(idx);
+        if next >= 0 {
+            focus_block_impl(next as usize, 0);
+        } else if prev >= 0 {
+            focus_block_impl(prev as usize, block_plain_u16(prev).len() as i32);
+        }
+    }
+}
+
 fn do_cut() {
-    if ed().whole_selected || ed().doc_sel.is_some() {
+    if ed().doc_sel.is_some() {
+        let s = selected_plain_text();
+        if s.is_empty() {
+            return;
+        }
+        set_clipboard_text(&s);
+        if let Some(pt) = delete_doc_selection() {
+            focus_doc_point(pt);
+        }
+        return;
+    }
+    if ed().whole_selected {
         return;
     }
     let s = selected_plain_text();
@@ -5297,6 +5605,11 @@ fn do_paste() {
         Some(t) => t,
         None => return,
     };
+    if ed().doc_sel.is_some() {
+        if let Some(pt) = delete_doc_selection() {
+            focus_doc_point(pt);
+        }
+    }
     if ed().target == TARGET_NONE {
         focus_end_of_doc();
         if ed().target == TARGET_NONE {
@@ -5957,7 +6270,7 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
     }
     let menu = unsafe { CreatePopupMenu() };
     let has_sel = !selected_plain_text().is_empty();
-    let can_cut = has_sel && !ed().whole_selected && ed().doc_sel.is_none();
+    let can_cut = has_sel && !ed().whole_selected;
     let inline_ok = inline_target_ok();
     let can_del = ed().cur < ed().doc.blocks.len()
         && (ed().target == TARGET_CELL
@@ -5972,10 +6285,23 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
         append_menu_str(menu, MF_STRING, 1004, "Select All");
         append_menu_str(menu, MF_STRING, 1013, "Copy Entire Note");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
-        let in_flags = if inline_ok { 0 } else { MF_GRAYED };
+        let in_flags = if inline_ok || ed().doc_sel.is_some() { 0 } else { MF_GRAYED };
         append_menu_str(menu, MF_STRING | in_flags, 1008, "Bold");
         append_menu_str(menu, MF_STRING | in_flags, 1009, "Italic");
         append_menu_str(menu, MF_STRING | in_flags, 1010, "Strikethrough");
+        append_menu_str(menu, MF_STRING | in_flags, 1050, "Text Color…");
+        append_menu_str(menu, MF_STRING | in_flags, 1051, "Background Color…");
+        let size_menu = CreatePopupMenu();
+        append_menu_str(size_menu, MF_STRING, 1020, "Default Size");
+        for (i, &size) in crate::FONT_SIZE_OPTIONS.iter().enumerate() {
+            append_menu_str(size_menu, MF_STRING, 1021 + i, &format!("{} px", size));
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP | in_flags,
+            size_menu as usize,
+            utf8_to_wide("Font Size").as_ptr(),
+        );
         append_menu_str(menu, MF_STRING | in_flags, 1011, "Inline Code");
         append_menu_str(menu, MF_STRING | in_flags, 1012, "Add Link");
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
@@ -5993,6 +6319,7 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
             hwnd,
             std::ptr::null(),
         );
+        DestroyMenu(size_menu);
         DestroyMenu(menu);
         match cmd {
             1001 => do_cut(),
@@ -6027,6 +6354,30 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
             1010 => toggle_char_style("strike"),
             1011 => toggle_char_style("code"),
             1012 => prompt_link_op(),
+            1020 => set_selection_font_size(0),
+            n if n >= 1021 && n < 1021 + crate::FONT_SIZE_OPTIONS.len() as i32 => {
+                set_selection_font_size(crate::FONT_SIZE_OPTIONS[(n - 1021) as usize]);
+            }
+            1050 => {
+                if let Some(c) = crate::ui_color_dialog::pick_color(
+                    "Text Color",
+                    crate::ui_color_dialog::TEXT_COLOR_PALETTE,
+                ) {
+                    set_selection_text_color(c);
+                } else {
+                    set_selection_text_color(0);
+                }
+            }
+            1051 => {
+                if let Some(c) = crate::ui_color_dialog::pick_color(
+                    "Background Color",
+                    crate::ui_color_dialog::BG_COLOR_PALETTE,
+                ) {
+                    set_selection_bg_color(c);
+                } else {
+                    set_selection_bg_color(0);
+                }
+            }
             _ => {}
         }
     }
@@ -6345,6 +6696,18 @@ pub fn block_editor_exec(cmd: &str, arg: &str) {
     }
     if c == "link" {
         prompt_link_op();
+        return;
+    }
+    if matches!(c.as_str(), "fontsize" | "font_size" | "size") {
+        set_selection_font_size(trim_ascii(arg).parse::<i32>().unwrap_or(0));
+        return;
+    }
+    if matches!(c.as_str(), "textcolor" | "text_color" | "color") {
+        set_selection_text_color(parse_hex_color(arg));
+        return;
+    }
+    if matches!(c.as_str(), "bgcolor" | "bg_color" | "backgroundcolor" | "background_color") {
+        set_selection_bg_color(parse_hex_color(arg));
         return;
     }
     if c == "undo" {

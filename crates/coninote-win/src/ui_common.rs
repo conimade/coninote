@@ -401,11 +401,39 @@ pub fn init_gfx(scale: f32) {
     f.mono = mk(ff_mono(), 13.5, FONT_STYLE_REGULAR);
     f.math = mk(ff_math(), 19.0, FONT_STYLE_ITALIC);
     f.date = mk(ff_ui(), 11.5, FONT_STYLE_REGULAR);
+    f.sized.clear();
+}
+
+/// GDI+ font for an explicit inline `[size=N]` run.
+/// `kind`: 0 = UI (Segoe UI), 1 = Semibold, 2 = Mono, 3 = Math.
+/// `size` is in the same CSS-pixel/sp unit used by `[size=N]` in the core
+/// and Android, scaled by the current display scale.
+pub fn sized_font(kind: u8, size: i32, style: i32) -> Font {
+    let size = size.clamp(8, 96);
+    let f = fonts();
+    if let Some(&(_, _, _, font)) = f.sized.iter().find(|e| e.0 == kind && e.1 == size && e.2 == style) {
+        return font;
+    }
+    let family = match kind {
+        1 => ff_semibold(),
+        2 => ff_mono(),
+        3 => ff_math(),
+        _ => ff_ui(),
+    };
+    let font = font_create(family, size as f32 * g().scale, style);
+    if !font.is_null() {
+        f.sized.push((kind, size, style, font));
+    }
+    font
 }
 
 pub fn destroy_gfx() {
     {
         let f = fonts();
+        for &(_, _, _, sf) in &f.sized {
+            font_delete(sf);
+        }
+        f.sized.clear();
         font_delete(f.ui13);
         f.ui13 = std::ptr::null_mut();
         font_delete(f.ui11);

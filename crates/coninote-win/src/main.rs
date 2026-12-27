@@ -8,6 +8,7 @@ mod ui;
 mod ui_common;
 mod ui_preview;
 mod ui_block_editor;
+mod ui_color_dialog;
 
 use std::cmp::{max, min};
 use std::ffi::c_void;
@@ -116,6 +117,13 @@ const CMD_STYLE_CHECK: i32 = 4038;
 const CMD_STYLE_QUOTE: i32 = 4039;
 const CMD_STYLE_CODE: i32 = 4040;
 const CMD_STYLE_MATH: i32 = 4041;
+const CMD_FONT_SIZE_DEFAULT: i32 = 4050;
+const CMD_FONT_SIZE_FIRST: i32 = 4051;
+const CMD_TEXT_COLOR: i32 = 4070;
+const CMD_BG_COLOR: i32 = 4071;
+
+/// Font sizes offered in the Format menu (same values as Android's font-size sheet).
+pub(crate) const FONT_SIZE_OPTIONS: &[i32] = &[12, 14, 16, 18, 20, 24, 28, 32, 40, 48];
 
 const IDC_SEARCH: i32 = 2001;
 const IDC_PREVIEW: i32 = 2002;
@@ -2319,6 +2327,25 @@ unsafe fn handle_menu_cmd(cmd: i32) {
         CMD_STRIKE => run_editor_cmd("strike", ""),
         CMD_INLINE_CODE => run_editor_cmd("inlinecode", ""),
         CMD_LINK => run_editor_cmd("link", ""),
+        CMD_FONT_SIZE_DEFAULT => run_editor_cmd("fontsize", "0"),
+        n if n >= CMD_FONT_SIZE_FIRST && n < CMD_FONT_SIZE_FIRST + FONT_SIZE_OPTIONS.len() as i32 => {
+            let size = FONT_SIZE_OPTIONS[(n - CMD_FONT_SIZE_FIRST) as usize];
+            run_editor_cmd("fontsize", &size.to_string());
+        }
+        CMD_TEXT_COLOR => {
+            if let Some(c) = crate::ui_color_dialog::pick_color("Text Color", crate::ui_color_dialog::TEXT_COLOR_PALETTE) {
+                run_editor_cmd("textcolor", &format!("#{:06X}", c & 0x00FF_FFFF));
+            } else {
+                run_editor_cmd("textcolor", "");
+            }
+        }
+        CMD_BG_COLOR => {
+            if let Some(c) = crate::ui_color_dialog::pick_color("Background Color", crate::ui_color_dialog::BG_COLOR_PALETTE) {
+                run_editor_cmd("bgcolor", &format!("#{:06X}", c & 0x00FF_FFFF));
+            } else {
+                run_editor_cmd("bgcolor", "");
+            }
+        }
         CMD_FMT_CHECKLIST => run_editor_cmd("insert", "todo"),
         CMD_INSERT_TABLE => run_editor_cmd("insert", "table"),
         CMD_INSERT_MATH => run_editor_cmd("insert", "math"),
@@ -2625,6 +2652,14 @@ unsafe fn show_style_menu(pt: POINT) {
     append_item(menu, MF_STRING, CMD_BOLD, "Bold");
     append_item(menu, MF_STRING, CMD_ITALIC, "Italic");
     append_item(menu, MF_STRING, CMD_STRIKE, "Strikethrough");
+    append_item(menu, MF_STRING, CMD_TEXT_COLOR, "Text Color…");
+    append_item(menu, MF_STRING, CMD_BG_COLOR, "Background Color…");
+    let size_menu = CreatePopupMenu();
+    append_item(size_menu, MF_STRING, CMD_FONT_SIZE_DEFAULT, "Default Size");
+    for (i, &size) in FONT_SIZE_OPTIONS.iter().enumerate() {
+        append_item(size_menu, MF_STRING, CMD_FONT_SIZE_FIRST + i as i32, &format!("{} px", size));
+    }
+    AppendMenuW(menu, MF_POPUP, size_menu as usize, utf8_to_wide("Font Size").as_ptr());
     append_item(menu, MF_STRING, CMD_INLINE_CODE, "Inline Code");
     append_item(menu, MF_STRING, CMD_LINK, "Link…");
     append_item(menu, MF_SEPARATOR, 0, "");
@@ -2653,6 +2688,7 @@ unsafe fn show_style_menu(pt: POINT) {
         g().hwnd,
         std::ptr::null(),
     );
+    DestroyMenu(size_menu);
     DestroyMenu(menu);
     if cmd != 0 {
         handle_menu_cmd(cmd);

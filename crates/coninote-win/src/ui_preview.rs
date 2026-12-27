@@ -37,12 +37,60 @@ const RF_LINK: i32 = 64;
 struct Run {
     text: String,
     flags: i32,
+    color: u32,
+    bg: u32,
+    font_size: i32,
 }
 
 fn flush_run(runs: &mut Vec<Run>, cur: &mut String, flags: i32) {
     if !cur.is_empty() {
-        runs.push(Run { text: std::mem::take(cur), flags });
+        runs.push(Run {
+            text: std::mem::take(cur),
+            flags,
+            color: 0,
+            bg: 0,
+            font_size: 0,
+        });
     }
+}
+
+fn push_link_run(runs: &mut Vec<Run>, text: String, flags: i32) {
+    runs.push(Run { text, flags, color: 0, bg: 0, font_size: 0 });
+}
+
+fn valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s.as_bytes()[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Parse an inline style tag at `i`: `[color=#RRGGBB]`, `[bg=#RRGGBB]`, `[size=N]`.
+fn parse_style_tag(s: &[char], i: usize) -> Option<(&'static str, u32, i32, usize)> {
+    let rest: String = s[i..].iter().take(32).collect();
+    let (tag, prefix_len) = if rest.starts_with("[color=") {
+        ("color", "[color=".len())
+    } else if rest.starts_with("[bg=") {
+        ("bg", "[bg=".len())
+    } else if rest.starts_with("[size=") {
+        ("size", "[size=".len())
+    } else {
+        return None;
+    };
+    let raw = rest.get(prefix_len..)?;
+    let close = raw.find(']')?;
+    let value = &raw[..close];
+    let (color, size) = if tag == "size" {
+        let n: i32 = value.parse().ok()?;
+        if !(8..=96).contains(&n) {
+            return None;
+        }
+        (0, n)
+    } else {
+        if !valid_hex_color(value) {
+            return None;
+        }
+        let v = u32::from_str_radix(&value[1..], 16).ok()?;
+        (0xFF00_0000 | v, 0)
+    };
+    Some((tag, color, size, i + prefix_len + close + 1))
 }
 
 fn is_tag_start(s: &[char], i: usize) -> bool {
@@ -107,19 +155,30 @@ fn parse_inline(text8: &str) -> Vec<Run> {
                 if e > i + 1 {
                     flush_run(&mut runs, &mut cur, flags);
                     let inner: String = s[i + 1..e].iter().collect();
-                    runs.push(Run { text: coninote_core::pretty_latex(&inner), flags: flags | RF_MATH });
+                    push_link_run(&mut runs, coninote_core::pretty_latex(&inner), flags | RF_MATH);
                     i = e + 1;
                     continue;
                 }
             }
         }
         if c == '[' {
-            let head: String = s[i..].iter().take(10).collect();
-            let open = head.starts_with("[color=") || head.starts_with("[bg=") || head.starts_with("[size=");
-            let close = head.starts_with("[/color]") || head.starts_with("[/bg]") || head.starts_with("[/size]");
-            if open || close {
-                if let Some(rel) = s[i..].iter().position(|&ch| ch == ']') {
-                    i += rel + 1;
+            if let Some((tag, color, size, after)) = parse_style_tag(&s, i) {
+                let close_tag = format!("[/{}]", tag);
+                let tail: String = s[after..].iter().collect();
+                if let Some(rel) = tail.find(&close_tag) {
+                    flush_run(&mut runs, &mut cur, flags);
+                    let inner: String = s[after..after + rel].iter().collect();
+                    let mut inner_runs = parse_inline(&inner);
+                    for r in &mut inner_runs {
+                        match tag {
+                            "color" => r.color = color,
+                            "bg" => r.bg = color,
+                            "size" => r.font_size = size,
+                            _ => {}
+                        }
+                    }
+                    runs.extend(inner_runs);
+                    i = after + rel + close_tag.len();
                     continue;
                 }
             }
@@ -137,7 +196,7 @@ fn parse_inline(text8: &str) -> Vec<Run> {
             if let Some(e) = e {
                 flush_run(&mut runs, &mut cur, flags);
                 let text: String = s[i + 2..e].iter().collect();
-                runs.push(Run { text, flags: RF_LINK });
+                push_link_run(&mut runs, text, RF_LINK);
                 i = e + 2;
                 continue;
             }
@@ -165,7 +224,7 @@ fn parse_inline(text8: &str) -> Vec<Run> {
                 if let Some(e) = e {
                     flush_run(&mut runs, &mut cur, flags);
                     let text: String = s[i + 1..mid].iter().collect();
-                    runs.push(Run { text, flags: RF_LINK });
+                    push_link_run(&mut runs, text, RF_LINK);
                     i = e + 1;
                     continue;
                 }
@@ -179,7 +238,7 @@ fn parse_inline(text8: &str) -> Vec<Run> {
             if e > i + 1 {
                 flush_run(&mut runs, &mut cur, flags);
                 let text: String = s[i..e].iter().collect();
-                runs.push(Run { text, flags: RF_LINK });
+                push_link_run(&mut runs, text, RF_LINK);
                 i = e;
                 continue;
             }
@@ -191,8 +250,42 @@ fn parse_inline(text8: &str) -> Vec<Run> {
     runs
 }
 
-fn font_for(flags: i32, base: Font, heading: bool) -> Font {
+fn font_for(flags: i32, base: Font, heading: bool, size: i32) -> Font {
     let f = fonts();
+    if size > 0 {
+        let kind: u8 = if (flags & RF_MATH) != 0 {
+            3
+        } else if (flags & RF_CODE) != 0 {
+            2
+        } else if heading {
+            1
+        } else {
+            0
+        };
+        let style = if heading {
+            if flags & (RF_BOLD | RF_ITALIC) != 0 {
+                crate::gdi::FONT_STYLE_BOLD_ITALIC
+            } else {
+                crate::gdi::FONT_STYLE_REGULAR
+            }
+        } else {
+            let bold = flags & RF_BOLD != 0;
+            let italic = flags & RF_ITALIC != 0;
+            if bold && italic {
+                crate::gdi::FONT_STYLE_BOLD_ITALIC
+            } else if bold {
+                crate::gdi::FONT_STYLE_BOLD
+            } else if italic {
+                crate::gdi::FONT_STYLE_ITALIC
+            } else {
+                crate::gdi::FONT_STYLE_REGULAR
+            }
+        };
+        let sf = crate::ui_common::sized_font(kind, size, style);
+        if !sf.is_null() {
+            return sf;
+        }
+    }
     if (flags & RF_MATH) != 0 {
         return f.math;
     }
@@ -217,39 +310,63 @@ fn font_for(flags: i32, base: Font, heading: bool) -> Font {
 struct Tok {
     s: String,
     flags: i32,
+    color: u32,
+    bg: u32,
+    font_size: i32,
     space: bool,
 }
 
 fn draw_rich(gr: &Graphics, runs: &[Run], x0: f32, mut y: f32, maxw: f32, base: Font, color: Color, line_h: f32, heading: bool) -> f32 {
     let mut toks: Vec<Tok> = Vec::new();
+    let mut max_size = 0i32;
     for r in runs {
+        max_size = max_size.max(r.font_size);
         let mut cur = String::new();
+        let push = |toks: &mut Vec<Tok>, s: String, space: bool, r: &Run| {
+            if !s.is_empty() {
+                toks.push(Tok {
+                    s,
+                    flags: r.flags,
+                    color: r.color,
+                    bg: r.bg,
+                    font_size: r.font_size,
+                    space,
+                });
+            }
+        };
         for c in r.text.chars() {
             if c.is_whitespace() {
-                if !cur.is_empty() {
-                    toks.push(Tok { s: std::mem::take(&mut cur), flags: r.flags, space: false });
-                }
-                toks.push(Tok { s: " ".to_string(), flags: r.flags, space: true });
+                push(&mut toks, std::mem::take(&mut cur), false, r);
+                push(&mut toks, " ".to_string(), true, r);
             } else {
                 cur.push(c);
             }
         }
-        if !cur.is_empty() {
-            toks.push(Tok { s: cur, flags: r.flags, space: false });
-        }
+        push(&mut toks, cur, false, r);
     }
     if toks.is_empty() {
         return y;
     }
+    let lh = if max_size > 0 {
+        line_h.max(crate::ui_common::SF(max_size as f32 * 1.45 + 6.0))
+    } else {
+        line_h
+    };
     let mut x = x0;
     let fmt = StringFormat::new();
     fmt.set_flags(FORMAT_FLAGS_NO_WRAP | FORMAT_FLAGS_MEASURE_TRAILING_SPACES);
     fmt.set_hotkey_prefix(HOTKEY_PREFIX_NONE);
     for t in &toks {
         let mut f = if t.space {
-            if heading { base } else { fonts().body }
+            if t.font_size > 0 {
+                font_for(t.flags, base, heading, t.font_size)
+            } else if heading {
+                base
+            } else {
+                fonts().body
+            }
         } else {
-            font_for(t.flags, base, heading)
+            font_for(t.flags, base, heading, t.font_size)
         };
         if f.is_null() {
             f = fonts().body;
@@ -257,20 +374,33 @@ fn draw_rich(gr: &Graphics, runs: &[Run], x0: f32, mut y: f32, maxw: f32, base: 
         let tw = text_w(gr, &t.s, f);
         if !t.space && x > x0 + 0.5 && x + tw > x0 + maxw + 0.5 {
             x = x0;
-            y += line_h;
+            y += lh;
         }
-        let tc = if (t.flags & RF_LINK) != 0 { col::GOLD } else { color };
+        let tc = if t.color != 0 {
+            Color(t.color)
+        } else if (t.flags & RF_LINK) != 0 {
+            col::GOLD
+        } else {
+            color
+        };
         let br = SolidBrush::new(tc);
         let fh = font_height(f, gr);
+        if t.bg != 0 {
+            fill_round(
+                gr,
+                &RectF::new(x - SF(1.0), y + SF(2.0), tw + SF(2.0), fh.max(lh - SF(4.0))),
+                SF(3.0),
+                Color(t.bg),
+            );
+        } else if !t.space && (t.flags & RF_CODE) != 0 {
+            fill_round(
+                gr,
+                &RectF::new(x - SF(2.0), y + SF(2.0), tw + SF(4.0), fh - SF(3.0)),
+                SF(3.0),
+                col::CODE_BG,
+            );
+        }
         if !t.space {
-            if (t.flags & RF_CODE) != 0 {
-                fill_round(
-                    gr,
-                    &RectF::new(x - SF(2.0), y + SF(2.0), tw + SF(4.0), fh - SF(3.0)),
-                    SF(3.0),
-                    col::CODE_BG,
-                );
-            }
             gr.draw_string(&t.s, f, &RectF::new(x, y, 0.0, 0.0), &fmt, &br);
             if (t.flags & RF_UNDERLINE) != 0 {
                 let pen = Pen::new(tc, SF(1.0));
@@ -283,7 +413,7 @@ fn draw_rich(gr: &Graphics, runs: &[Run], x0: f32, mut y: f32, maxw: f32, base: 
         }
         x += tw;
     }
-    y + line_h
+    y + lh
 }
 
 fn draw_rich_text(gr: &Graphics, text8: &str, x0: f32, y: f32, maxw: f32, base: Font, color: Color, line_h: f32, heading: bool) -> f32 {

@@ -338,6 +338,29 @@ fn render_inline(text: &str, opts: &RenderOptions) -> String {
                 }
             }
         }
+        if b[i] == b'[' {
+            if let Some((tag, value, after)) = crate::block_doc::parse_style_tag(text, i) {
+                let close_tag = format!("[/{}]", tag);
+                if let Some(rel) = text[after..].find(&close_tag) {
+                    let inner_end = after + rel;
+                    let inner = &text[after..inner_end];
+                    let mut style = String::new();
+                    match tag {
+                        "color" => style.push_str(&format!("color:{};", value)),
+                        "bg" => style.push_str(&format!("background-color:{};", value)),
+                        "size" => style.push_str(&format!("font-size:{}px;", value)),
+                        _ => {}
+                    }
+                    out.push_str("<span style=\"");
+                    out.push_str(&style);
+                    out.push_str("\">");
+                    out.push_str(&render_inline(inner, opts));
+                    out.push_str("</span>");
+                    i = inner_end + close_tag.len();
+                    continue;
+                }
+            }
+        }
         if i + 2 <= b.len() && &b[i..i + 2] == b"[[" {
             if let Some(rel) = text[i + 2..].find("]]") {
                 let end = i + 2 + rel;

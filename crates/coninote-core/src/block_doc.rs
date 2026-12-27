@@ -78,6 +78,9 @@ pub struct InlineRun {
     pub bold: bool,
     pub italic: bool,
     pub strike: bool,
+    pub color: String,
+    pub bg: String,
+    pub font_size: i32,
     pub code: bool,
     pub link: bool,
     pub href: String,
@@ -128,6 +131,38 @@ fn is_md_punct(c: u8) -> bool {
     b"\\\x60*_{}[]()#+-.!~|$>".contains(&c)
 }
 
+pub(crate) fn valid_hex_color(s: &str) -> bool {
+    s.len() == 7 && s.starts_with('#') && s.as_bytes()[1..].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+pub(crate) fn parse_style_tag(s: &str, i: usize) -> Option<(&'static str, String, usize)> {
+    let rest = s.get(i..)?;
+    let (tag, prefix) = if rest.starts_with("[color=") {
+        ("color", "[color=".len())
+    } else if rest.starts_with("[bg=") {
+        ("bg", "[bg=".len())
+    } else if rest.starts_with("[size=") {
+        ("size", "[size=".len())
+    } else {
+        return None;
+    };
+    let close = rest[prefix..].find(']')? + prefix;
+    let raw = &rest[prefix..close];
+    let value = if tag == "size" {
+        let n: i32 = raw.parse().ok()?;
+        if !(8..=96).contains(&n) {
+            return None;
+        }
+        n.to_string()
+    } else {
+        if !valid_hex_color(raw) {
+            return None;
+        }
+        raw.to_ascii_uppercase()
+    };
+    Some((tag, value, i + close + 1))
+}
+
 fn is_space_char(c: u8) -> bool {
     c.is_ascii_whitespace()
 }
@@ -149,6 +184,9 @@ fn runs_compatible(a: &InlineRun, b: &InlineRun) -> bool {
     a.bold == b.bold
         && a.italic == b.italic
         && a.strike == b.strike
+        && a.color == b.color
+        && a.bg == b.bg
+        && a.font_size == b.font_size
         && a.code == b.code
         && a.link == b.link
         && a.href == b.href
@@ -263,6 +301,25 @@ fn parse_inline_rec(s: &str, style: &InlineRun, out: &mut Vec<InlineRun>, depth:
                             continue;
                         }
                     }
+                }
+            }
+        }
+        if c == b'[' {
+            if let Some((tag, value, after)) = parse_style_tag(s, i) {
+                let close_tag = format!("[/{}]", tag);
+                if let Some(rel) = s[after..].find(&close_tag) {
+                    let inner_end = after + rel;
+                    let inner = &s[after..inner_end];
+                    let mut st = style.clone();
+                    match tag {
+                        "color" => st.color = value,
+                        "bg" => st.bg = value,
+                        "size" => st.font_size = value.parse().unwrap_or(0),
+                        _ => {}
+                    }
+                    parse_inline_rec(inner, &st, out, depth + 1);
+                    i = inner_end + close_tag.len();
+                    continue;
                 }
             }
         }
@@ -1478,6 +1535,15 @@ impl BlockDocument {
                     s2 = format!("**{}**", s2);
                 } else if run.italic {
                     s2 = format!("*{}*", s2);
+                }
+                if valid_hex_color(&run.color) {
+                    s2 = format!("[color={}]{}[/color]", run.color.to_ascii_uppercase(), s2);
+                }
+                if valid_hex_color(&run.bg) {
+                    s2 = format!("[bg={}]{}[/bg]", run.bg.to_ascii_uppercase(), s2);
+                }
+                if run.font_size > 0 {
+                    s2 = format!("[size={}]{}[/size]", run.font_size.clamp(8, 96), s2);
                 }
                 s = s2;
             }

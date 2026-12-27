@@ -14,12 +14,16 @@ import android.text.Editable
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextPaint
+import android.text.style.BackgroundColorSpan
 import android.text.style.CharacterStyle
+import android.text.style.ForegroundColorSpan
+import android.text.style.MetricAffectingSpan
 import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.UpdateAppearance
 import org.json.JSONArray
+import java.util.Locale
 
 internal val ecText = Color.parseColor("#1C1C1E")
 internal val ecSecondary = Color.parseColor("#8E8E93")
@@ -53,6 +57,28 @@ internal class DocSelectionSpan : CharacterStyle(), UpdateAppearance {
         tp.bgColor = ecSelection
     }
 }
+
+internal class FontSizeSpan(val sizeSp: Int) : MetricAffectingSpan() {
+    override fun updateDrawState(tp: TextPaint) {
+        tp.textSize = sizeSp * android.content.res.Resources.getSystem().displayMetrics.scaledDensity
+    }
+
+    override fun updateMeasureState(p: TextPaint) {
+        p.textSize = sizeSp * android.content.res.Resources.getSystem().displayMetrics.scaledDensity
+    }
+}
+
+internal fun parseHexColor(raw: String): Int? {
+    val s = raw.trim()
+    if (!s.startsWith("#")) return null
+    val hex = s.substring(1)
+    if (hex.length != 6 && hex.length != 8) return null
+    val v = hex.toLongOrNull(16) ?: return null
+    return if (hex.length == 6) (0xFF000000L or v).toInt() else v.toInt()
+}
+
+internal fun formatHexColor(color: Int): String =
+    String.format(Locale.US, "#%06X", color and 0xFFFFFF)
 
 internal class LinkSpan(val url: String) : CharacterStyle(), UpdateAppearance {
     override fun updateDrawState(tp: TextPaint) {
@@ -139,6 +165,16 @@ internal object BlockMarkdown {
             if (r.optBoolean("bold")) sb.setSpan(StyleSpan(Typeface.BOLD), start, end, flags)
             if (r.optBoolean("italic")) sb.setSpan(StyleSpan(Typeface.ITALIC), start, end, flags)
             if (r.optBoolean("strike")) sb.setSpan(StrikethroughSpan(), start, end, flags)
+            parseHexColor(r.optString("color", ""))?.let {
+                sb.setSpan(ForegroundColorSpan(it), start, end, flags)
+            }
+            parseHexColor(r.optString("bg", ""))?.let {
+                sb.setSpan(BackgroundColorSpan(it), start, end, flags)
+            }
+            val fontSize = r.optInt("fontSize", 0)
+            if (fontSize > 0) {
+                sb.setSpan(FontSizeSpan(fontSize.coerceIn(8, 96)), start, end, flags)
+            }
             if (r.optBoolean("code")) sb.setSpan(CodeSpan(), start, end, flags)
             if (r.optBoolean("link")) sb.setSpan(LinkSpan(r.optString("href", "")), start, end, flags)
             if (r.optBoolean("wiki")) sb.setSpan(WikiSpan(text), start, end, flags)
@@ -153,6 +189,10 @@ internal object BlockMarkdown {
     }
 
     private fun fill(arr: Array<String?>, s: Int, e: Int, value: String) {
+        for (i in s until e) arr[i] = value
+    }
+
+    private fun fill(arr: IntArray, s: Int, e: Int, value: Int) {
         for (i in s until e) arr[i] = value
     }
 
@@ -175,6 +215,9 @@ internal object BlockMarkdown {
         val wiki = BooleanArray(n)
         val tag = BooleanArray(n)
         val math = BooleanArray(n)
+        val color = arrayOfNulls<String>(n)
+        val bg = arrayOfNulls<String>(n)
+        val fontSize = IntArray(n)
         val img = arrayOfNulls<String>(n)
         val link = arrayOfNulls<String>(n)
         for (sp in ed.getSpans(0, n, Any::class.java)) {
@@ -187,6 +230,9 @@ internal object BlockMarkdown {
                     if (sp.style and Typeface.ITALIC != 0) fill(italic, s, e)
                 }
                 is StrikethroughSpan -> fill(strike, s, e)
+                is ForegroundColorSpan -> fill(color, s, e, formatHexColor(sp.foregroundColor))
+                is BackgroundColorSpan -> fill(bg, s, e, formatHexColor(sp.backgroundColor))
+                is FontSizeSpan -> fill(fontSize, s, e, sp.sizeSp)
                 is CodeSpan -> fill(code, s, e)
                 is WikiSpan -> fill(wiki, s, e)
                 is TagSpan -> fill(tag, s, e)
@@ -201,6 +247,7 @@ internal object BlockMarkdown {
             var j = i + 1
             while (j < n &&
                 bold[j] == bold[i] && italic[j] == italic[i] && strike[j] == strike[i] &&
+                color[j] == color[i] && bg[j] == bg[i] && fontSize[j] == fontSize[i] &&
                 code[j] == code[i] && wiki[j] == wiki[i] && tag[j] == tag[i] &&
                 math[j] == math[i] && img[j] == img[i] && link[j] == link[i]
             ) j++
@@ -225,6 +272,9 @@ internal object BlockMarkdown {
                     italic[i] -> "*$body*"
                     else -> body
                 }
+                color[i]?.let { body = "[color=$it]$body[/color]" }
+                bg[i]?.let { body = "[bg=$it]$body[/bg]" }
+                if (fontSize[i] > 0) body = "[size=${fontSize[i]}]$body[/size]"
                 out.append(body)
             }
             i = j

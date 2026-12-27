@@ -1386,6 +1386,9 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             "Bold" to { c.exec("bold") },
             "Italic" to { c.exec("italic") },
             "Strikethrough" to { c.exec("strike") },
+            "Font Size" to { showFontSizeSheet() },
+            "Text Color" to { showColorPicker("Text Color", textColorPalette()) { c.setSelectionTextColor(it) } },
+            "Background Color" to { showColorPicker("Background Color", backgroundPalette()) { c.setSelectionBackgroundColor(it) } },
             "Inline Code" to { c.exec("inlinecode") },
             "Link" to { c.exec("link") },
             "Title" to { c.exec("heading1") },
@@ -1403,6 +1406,86 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             "Redo" to { c.redo() }
         )
         showActionSheet("Format", actions)
+    }
+
+    private fun showFontSizeSheet() {
+        val c = editorController ?: return
+        if (activeNote?.deleted == true) return
+        val sizes = listOf(12, 14, 16, 18, 20, 24, 28, 32, 40, 48)
+        val actions = ArrayList<Pair<String, () -> Unit>>()
+        actions.add("Default Size" to { c.setSelectionFontSize(0) })
+        sizes.forEach { size -> actions.add("$size sp" to { c.setSelectionFontSize(size) }) }
+        showActionSheet("Font Size", actions)
+    }
+
+    private fun textColorPalette(): List<Int> = listOf(
+        Color.parseColor("#1C1C1E"),
+        Color.parseColor("#8E8E93"),
+        Color.parseColor("#FF3B30"),
+        Color.parseColor("#FF9500"),
+        Color.parseColor("#E5A900"),
+        Color.parseColor("#34C759"),
+        Color.parseColor("#30B0C7"),
+        Color.parseColor("#007AFF"),
+        Color.parseColor("#5856D6"),
+        Color.parseColor("#AF52DE"),
+        Color.parseColor("#FF2D55")
+    )
+
+    private fun backgroundPalette(): List<Int> = listOf(
+        Color.parseColor("#FFF3B0"),
+        Color.parseColor("#FFE0B2"),
+        Color.parseColor("#FFCDD2"),
+        Color.parseColor("#F8BBD0"),
+        Color.parseColor("#E1BEE7"),
+        Color.parseColor("#BBDEFB"),
+        Color.parseColor("#B2EBF2"),
+        Color.parseColor("#C8E6C9"),
+        Color.parseColor("#F0F4C3"),
+        Color.parseColor("#E0E0E0")
+    )
+
+    private fun showColorPicker(title: String, colors: List<Int>, onPick: (Int?) -> Unit) {
+        lateinit var dialog: AlertDialog
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val perRow = 5
+        var idx = 0
+        while (idx < colors.size) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            for (col in 0 until perRow) {
+                val color = colors.getOrNull(idx)
+                if (color == null) {
+                    row.addView(View(this), LinearLayout.LayoutParams(0, dp(48), 1f))
+                } else {
+                    val swatch = View(this).apply {
+                        background = roundedBg(color, 10f, cTertiary, 1f)
+                        isClickable = true
+                        contentDescription = formatHexColor(color)
+                    }
+                    row.addView(swatch, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+                        setMargins(dp(4), dp(4), dp(4), dp(4))
+                    })
+                    swatch.setOnClickListener {
+                        onPick(color)
+                        dialog.dismiss()
+                    }
+                }
+                idx++
+            }
+            content.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle(title)
+            .setView(content)
+            .setNeutralButton("Default") { _, _ -> onPick(null) }
+            .setNegativeButton("Cancel", null)
+            .show()
     }
 
     // ---------------------------------------------------------------------

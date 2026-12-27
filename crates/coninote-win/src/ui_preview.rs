@@ -113,6 +113,17 @@ fn parse_inline(text8: &str) -> Vec<Run> {
                 }
             }
         }
+        if c == '[' {
+            let head: String = s[i..].iter().take(10).collect();
+            let open = head.starts_with("[color=") || head.starts_with("[bg=") || head.starts_with("[size=");
+            let close = head.starts_with("[/color]") || head.starts_with("[/bg]") || head.starts_with("[/size]");
+            if open || close {
+                if let Some(rel) = s[i..].iter().position(|&ch| ch == ']') {
+                    i += rel + 1;
+                    continue;
+                }
+            }
+        }
         if c == '[' && i + 1 < n && s[i + 1] == '[' {
             let mut e: Option<usize> = None;
             let mut p = i + 2;

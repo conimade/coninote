@@ -151,6 +151,21 @@ fn test_block_document_roundtrip_and_editing() {
         "**b** *i* ~~s~~ \x60c\x60 $m$ [[W]] #t [l](https://x)"
     );
 
+    let styled_md = "[size=22][bg=#FFFF00][color=#FF0000]**注意**[/color][/bg][/size] tail";
+    let styled_runs = BlockDocument::parse_inline(styled_md);
+    assert_eq!(styled_runs.len(), 2);
+    assert!(styled_runs[0].bold);
+    assert_eq!(styled_runs[0].text, "注意");
+    assert_eq!(styled_runs[0].color, "#FF0000");
+    assert_eq!(styled_runs[0].bg, "#FFFF00");
+    assert_eq!(styled_runs[0].font_size, 22);
+    assert!(styled_runs[1].color.is_empty() && styled_runs[1].bg.is_empty() && styled_runs[1].font_size == 0);
+    assert_eq!(BlockDocument::serialize_inline(&styled_runs), styled_md);
+    assert_eq!(BlockDocument::inline_to_plain(styled_md), "注意 tail");
+    // Legacy plain markdown keeps default style fields.
+    let legacy = BlockDocument::parse_inline("plain **bold**");
+    assert!(legacy.iter().all(|r| r.color.is_empty() && r.bg.is_empty() && r.font_size == 0));
+
     assert_eq!(BlockDocument::detect_shortcut("# ").block_type, BlockType::Heading1);
     assert_eq!(BlockDocument::detect_shortcut("## ").block_type, BlockType::Heading2);
     assert_eq!(BlockDocument::detect_shortcut("- ").block_type, BlockType::Bullet);

@@ -76,10 +76,36 @@ const IF_IMAGE: u16 = 256;
 struct CharStyle {
     flags: u16,
     link: i32,
+    color: u32,
+    bg: u32,
+    font_size: i32,
 }
 impl Default for CharStyle {
     fn default() -> CharStyle {
-        CharStyle { flags: 0, link: -1 }
+        CharStyle { flags: 0, link: -1, color: 0, bg: 0, font_size: 0 }
+    }
+}
+
+fn parse_hex_color(s: &str) -> u32 {
+    let t = s.trim();
+    if !t.starts_with('#') || (t.len() != 7 && t.len() != 9) {
+        return 0;
+    }
+    let Ok(v) = u32::from_str_radix(&t[1..], 16) else {
+        return 0;
+    };
+    if t.len() == 7 {
+        0xFF00_0000 | v
+    } else {
+        v
+    }
+}
+
+fn format_hex_color(c: u32) -> String {
+    if c == 0 {
+        String::new()
+    } else {
+        format!("#{:06X}", c & 0x00FF_FFFF)
     }
 }
 
@@ -162,9 +188,11 @@ fn styled_from_markdown(md: &str) -> StyledText {
             }
         }
         let w = to_utf16(&r.text);
+        let color = parse_hex_color(&r.color);
+        let bg = parse_hex_color(&r.bg);
         for ch in w {
             out.text.push(ch);
-            out.st.push(CharStyle { flags: f, link: lid });
+            out.st.push(CharStyle { flags: f, link: lid, color, bg, font_size: r.font_size });
         }
     }
     out
@@ -178,6 +206,9 @@ fn styled_to_markdown(st: &StyledText) -> String {
         while j < st.text.len()
             && st.st[j].flags == st.st[i].flags
             && st.st[j].link == st.st[i].link
+            && st.st[j].color == st.st[i].color
+            && st.st[j].bg == st.st[i].bg
+            && st.st[j].font_size == st.st[i].font_size
         {
             j += 1;
         }
@@ -185,6 +216,9 @@ fn styled_to_markdown(st: &StyledText) -> String {
         r.text = wide_to_utf8(&st.text[i..j]);
         let f = st.st[i].flags;
         let lid = st.st[i].link;
+        r.color = format_hex_color(st.st[i].color);
+        r.bg = format_hex_color(st.st[i].bg);
+        r.font_size = st.st[i].font_size;
         let link_target = || -> String {
             if lid >= 0 && (lid as usize) < st.links.len() {
                 return wide_to_utf8(&st.links[lid as usize]);

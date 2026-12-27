@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="edit_menu_paste">粘贴</string>
+    <string name="edit_menu_select">选择</string>
+    <string name="edit_menu_select_all">全选</string>
+    <string name="edit_menu_copy">复制</string>
+    <string name="edit_menu_cut">剪切</string>
+</resources>

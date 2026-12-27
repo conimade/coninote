@@ -1257,6 +1257,9 @@ pub unsafe extern "C" fn Java_com_coninote_app_NativeCore_blockParseInlineJson(
         o["bold"] = Json::from(r.bold);
         o["italic"] = Json::from(r.italic);
         o["strike"] = Json::from(r.strike);
+        o["color"] = Json::from(r.color.as_str());
+        o["bg"] = Json::from(r.bg.as_str());
+        o["fontSize"] = Json::from(r.font_size as i64);
         o["code"] = Json::from(r.code);
         o["link"] = Json::from(r.link);
         o["href"] = Json::from(r.href.as_str());

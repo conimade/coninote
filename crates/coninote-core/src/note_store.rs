@@ -1,3 +1,4 @@
+use crate::block_doc::BlockDocument;
 use crate::crdt::three_way_merge;
 use crate::json::Json;
 use crate::note::{
@@ -607,7 +608,8 @@ impl NoteStore {
                 continue;
             }
             if !qlow.is_empty() {
-                let mut matched = n.title.to_ascii_lowercase().contains(&qlow)
+                let title_plain = BlockDocument::inline_to_plain(&n.title);
+                let mut matched = title_plain.to_ascii_lowercase().contains(&qlow)
                     || (!n.locked && n.body.to_ascii_lowercase().contains(&qlow));
                 if !matched {
                     for t in &n.tags {
@@ -721,7 +723,9 @@ impl NoteStore {
         let inner = self.inner.lock().unwrap();
         let target = title.to_ascii_lowercase();
         for n in &inner.notes {
-            if !n.deleted && n.title.to_ascii_lowercase() == target {
+            if !n.deleted
+                && BlockDocument::inline_to_plain(&n.title).to_ascii_lowercase() == target
+            {
                 return Some(n.clone());
             }
         }

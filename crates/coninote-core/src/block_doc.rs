@@ -838,7 +838,9 @@ impl BlockDocument {
             doc.title = if plain.is_empty() {
                 "New Note".to_string()
             } else {
-                plain
+                // Keep inline styling markup (e.g. [color=#..]...[/color]) in
+                // the title so rich title formatting survives round-trips.
+                t
             };
             idx += 1;
         }
@@ -1559,6 +1561,38 @@ impl BlockDocument {
             out.push_str(&r.text);
         }
         out
+    }
+
+    /// Truncate inline Markdown so that its plain-text content is at most
+    /// `max_plain_bytes` bytes, keeping formatting markup balanced.
+    pub fn truncate_inline_markdown(markdown: &str, max_plain_bytes: usize) -> String {
+        let runs = BlockDocument::parse_inline(markdown);
+        let mut total = 0usize;
+        let mut out: Vec<InlineRun> = Vec::new();
+        let mut stopped = false;
+        for mut r in runs {
+            if stopped {
+                break;
+            }
+            let mut cut = r.text.len();
+            for (i, ch) in r.text.char_indices() {
+                let next = i + ch.len_utf8();
+                if total + next > max_plain_bytes {
+                    cut = i;
+                    stopped = true;
+                    break;
+                }
+            }
+            if cut < r.text.len() {
+                r.text.truncate(cut);
+                stopped = true;
+            }
+            total += r.text.len();
+            if !r.text.is_empty() || r.image {
+                out.push(r);
+            }
+        }
+        BlockDocument::serialize_inline(&out)
     }
 
     pub fn detect_shortcut(text: &str) -> MarkdownShortcut {

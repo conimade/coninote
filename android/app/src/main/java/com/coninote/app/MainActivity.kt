@@ -374,6 +374,11 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         )
     }
 
+    private fun plainNoteTitle(raw: String?): String {
+        val t = BlockMarkdown.plainInline(raw ?: "").trim()
+        return t.ifEmpty { "New Note" }
+    }
+
     private fun splitNoteBody(raw: String?): Pair<String, String> {
         val body = (raw ?: "").replace("\r\n", "\n").replace('\r', '\n')
         val lines = body.split("\n")
@@ -393,7 +398,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
                     if (m != null) t = t.substring(m.range.last + 1).trim()
                 }
             }
-            title = t.replace("**", "").replace("~~", "").replace("++", "").replace("`", "").trim()
+            title = BlockMarkdown.plainInline(t).trim()
             idx++
         }
         while (idx < lines.size && lines[idx].trim().isEmpty()) idx++
@@ -948,7 +953,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         items.sortWith(Comparator { a, b ->
             if (a.pinned != b.pinned) return@Comparator if (a.pinned) -1 else 1
             when (sortMode) {
-                "Title" -> a.title.lowercase(Locale.getDefault()).compareTo(b.title.lowercase(Locale.getDefault()))
+                "Title" -> plainNoteTitle(a.title).lowercase(Locale.getDefault()).compareTo(plainNoteTitle(b.title).lowercase(Locale.getDefault()))
                 "Date Created" -> b.createdAt.compareTo(a.createdAt)
                 else -> b.updatedAt.compareTo(a.updatedAt)
             }
@@ -1071,7 +1076,8 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        titleRow.addView(makeText(item.title, 17f, cText, bold = true).apply {
+        titleRow.addView(makeText("", 17f, cText, bold = true).apply {
+            setText(BlockMarkdown.buildEditable(item.title.ifEmpty { "New Note" }), TextView.BufferType.SPANNABLE)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1247,7 +1253,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
         for (i in 0 until arr.length()) {
             val o = arr.optJSONObject(i) ?: continue
             val item = parseNoteItem(o)
-            if (item.title.equals(target, ignoreCase = true)) {
+            if (plainNoteTitle(item.title).equals(target, ignoreCase = true)) {
                 found = item
                 break
             }
@@ -1446,46 +1452,8 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
     )
 
     private fun showColorPicker(title: String, colors: List<Int>, onPick: (Int?) -> Unit) {
-        lateinit var dialog: AlertDialog
-        val content = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-        }
-        val perRow = 5
-        var idx = 0
-        while (idx < colors.size) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            for (col in 0 until perRow) {
-                val color = colors.getOrNull(idx)
-                if (color == null) {
-                    row.addView(View(this), LinearLayout.LayoutParams(0, dp(48), 1f))
-                } else {
-                    val swatch = View(this).apply {
-                        background = roundedBg(color, 10f, cTertiary, 1f)
-                        isClickable = true
-                        contentDescription = formatHexColor(color)
-                    }
-                    row.addView(swatch, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
-                        setMargins(dp(4), dp(4), dp(4), dp(4))
-                    })
-                    swatch.setOnClickListener {
-                        onPick(color)
-                        dialog.dismiss()
-                    }
-                }
-                idx++
-            }
-            content.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        }
-        dialog = AlertDialog.Builder(this)
-            .setTitle(title)
-            .setView(content)
-            .setNeutralButton("Default") { _, _ -> onPick(null) }
-            .setNegativeButton("Cancel", null)
-            .show()
+        val initial = colors.firstOrNull() ?: Color.parseColor("#1C1C1E")
+        showConiColorPicker(this, title, colors, initial, onPick)
     }
 
     // ---------------------------------------------------------------------
@@ -1556,7 +1524,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
     private fun confirmSoftDelete(item: NoteItem) {
         AlertDialog.Builder(this)
             .setTitle("Delete Note")
-            .setMessage("Move \"${item.title}\" to Recently Deleted?")
+            .setMessage("Move \"${plainNoteTitle(item.title)}\" to Recently Deleted?")
             .setPositiveButton("Delete") { _, _ ->
                 if (NativeCore.deleteNote(item.id)) {
                     toast("Note moved to Recently Deleted")
@@ -1574,10 +1542,11 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
     private fun confirmPermanentDelete(item: NoteItem?) {
         val id = item?.id ?: activeNoteId
         val title = item?.title ?: activeNote?.title ?: "This note"
+        val plainTitle = plainNoteTitle(title)
         if (id.isEmpty()) return
         AlertDialog.Builder(this)
             .setTitle("Delete Permanently")
-            .setMessage("\"${title}\" will be deleted permanently.\nThis action cannot be undone.")
+            .setMessage("\"${plainTitle}\" will be deleted permanently.\nThis action cannot be undone.")
             .setPositiveButton("Delete") { _, _ ->
                 if (NativeCore.deleteNotePermanent(id)) {
                     toast("Note deleted")
@@ -1702,7 +1671,7 @@ class MainActivity : AppCompatActivity(), NativeEventListener {
             destructive = actions.size
             actions.add("Delete" to { confirmSoftDelete(item) })
         }
-        showActionSheet(item.title, actions, destructive)
+        showActionSheet(plainNoteTitle(item.title), actions, destructive)
     }
 
     private fun showEditorMoreMenu() {

@@ -274,6 +274,7 @@ enum FK {
     H2,
     H3,
     Title,
+    ListTitle,
     Mono,
     Math,
 }
@@ -311,6 +312,13 @@ fn font_for(base: FK, flags: u16) -> Font {
         FK::Title => {
             if !f.title24.is_null() {
                 f.title24
+            } else {
+                f.body
+            }
+        }
+        FK::ListTitle => {
+            if !f.semi14.is_null() {
+                f.semi14
             } else {
                 f.body
             }
@@ -362,12 +370,12 @@ fn font_for_style(base: FK, cs: &CharStyle) -> Font {
         2
     } else {
         match base {
-            FK::H1 | FK::Title | FK::H2 | FK::H3 => 1,
+            FK::H1 | FK::Title | FK::H2 | FK::H3 | FK::ListTitle => 1,
             _ => 0,
         }
     };
     let style = match base {
-        FK::H1 | FK::Title | FK::H2 | FK::H3 => {
+        FK::H1 | FK::Title | FK::H2 | FK::H3 | FK::ListTitle => {
             if cs.flags & (IF_BOLD | IF_ITALIC) != 0 {
                 crate::gdi::FONT_STYLE_BOLD_ITALIC
             } else {
@@ -745,6 +753,33 @@ struct DocRange {
     focus: DocPoint,
 }
 
+// Word-style floating mini toolbar shown above an active text selection.
+const MT_BOLD: i32 = 1;
+const MT_ITALIC: i32 = 2;
+const MT_STRIKE: i32 = 3;
+const MT_CODE: i32 = 4;
+const MT_TEXT_COLOR: i32 = 5;
+const MT_BG_COLOR: i32 = 6;
+const MT_SIZE: i32 = 7;
+const MT_ITEMS: [i32; 7] = [
+    MT_BOLD,
+    MT_ITALIC,
+    MT_STRIKE,
+    MT_CODE,
+    MT_TEXT_COLOR,
+    MT_BG_COLOR,
+    MT_SIZE,
+];
+
+#[derive(Clone, Copy, Default)]
+struct MiniToolbarGeom {
+    visible: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
 struct Editor {
     doc: BlockDocument,
     layouts: Vec<BlockLayout>,
@@ -788,6 +823,8 @@ struct Editor {
     cached_total_h: f32,
     chars_cache: HashMap<u64, f32>,
     words_cache: HashMap<(usize, Vec<u16>), f32>,
+    mini_toolbar: MiniToolbarGeom,
+    mini_toolbar_hover: i32,
 }
 
 impl Editor {
@@ -834,6 +871,8 @@ impl Editor {
             cached_total_h: 0.0,
             chars_cache: HashMap::new(),
             words_cache: HashMap::new(),
+            mini_toolbar: MiniToolbarGeom::default(),
+            mini_toolbar_hover: 0,
         }
     }
 }
@@ -981,7 +1020,7 @@ fn ensure_layouts_size() {
 fn sync_buf_to_doc() -> bool {
     let e = ed();
     if e.target == TARGET_TITLE {
-        let t = wide_to_utf8(&e.buf.text);
+        let t = styled_to_markdown(&e.buf);
         if e.doc.title == t {
             return false;
         }
@@ -1039,7 +1078,7 @@ fn sync_buf_to_doc() -> bool {
 fn load_buf_from_doc() {
     let e = ed();
     if e.target == TARGET_TITLE {
-        e.buf = styled_plain(&to_utf16(&e.doc.title));
+        e.buf = styled_from_markdown(&e.doc.title);
         return;
     }
     if e.target == TARGET_BLOCK && e.cur < e.doc.blocks.len() {
@@ -1400,7 +1439,7 @@ fn ensure_title_layout(gr: &Graphics) {
     if e.title_width_key == e.content_w_key {
         return;
     }
-    e.title_styled = styled_plain(&to_utf16(&e.doc.title));
+    e.title_styled = styled_from_markdown(&e.doc.title);
     e.title_pad_top = SF(2.0);
     e.title_pad_bottom = SF(8.0);
     let cw = e.content_w;
@@ -1435,7 +1474,7 @@ fn layout_block_text(md: &str) -> String {
 fn block_plain_u16(block: i32) -> Vec<u16> {
     let e = ed();
     if block < 0 {
-        return to_utf16(&e.doc.title);
+        return to_utf16(&layout_block_text(&e.doc.title));
     }
     let idx = block as usize;
     if idx >= e.doc.blocks.len() {
@@ -2423,6 +2462,31 @@ fn draw_block(gr: &Graphics, idx: usize, top_y: f32) {
     }
 }
 
+/// Draw a note-list row title with inline rich-text styling (colors, background).
+/// Falls back to a single line clipped to the row width.
+pub fn draw_note_list_title(
+    gr: &Graphics,
+    markdown: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    line_h: f32,
+) {
+    if markdown.is_empty() {
+        return;
+    }
+    let st = styled_from_markdown(markdown);
+    if st.text.is_empty() {
+        return;
+    }
+    let mut l = build_text_layout(gr, &st, w, FK::ListTitle, line_h);
+    if l.lines.len() > 1 {
+        l.lines.truncate(1);
+    }
+    let act = TextActive::default();
+    draw_styled_text(gr, &st, &l, x, y, FK::ListTitle, line_h, col::TEXT, &act, &[]);
+}
+
 struct ScrollGeom {
     visible: bool,
     track_x: f32,
@@ -2457,6 +2521,362 @@ fn scroll_geom(total_h: f32) -> ScrollGeom {
     let denom = (total_h - view_h).max(1.0);
     sg.thumb_y = sg.track_y + (sg.track_h - sg.thumb_h) * (e.scroll_y as f32 / denom);
     sg
+}
+
+fn mini_toolbar_metrics() -> (f32, f32, f32) {
+    (SF(32.0), SF(34.0), SF(6.0))
+}
+
+fn mini_toolbar_button_rect(g: &MiniToolbarGeom, index: usize) -> RectF {
+    let (bw, _bh, pad) = mini_toolbar_metrics();
+    RectF::new(g.x + pad + index as f32 * bw, g.y, bw, g.h)
+}
+
+fn mini_toolbar_hit(g: &MiniToolbarGeom, px: i32, py: i32) -> Option<usize> {
+    if !g.visible {
+        return None;
+    }
+    let (x, y) = (px as f32, py as f32);
+    if x < g.x || x > g.x + g.w || y < g.y || y > g.y + g.h {
+        return None;
+    }
+    for i in 0..MT_ITEMS.len() {
+        let r = mini_toolbar_button_rect(g, i);
+        if x >= r.X && x <= r.right() && y >= r.Y && y <= r.bottom() {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn selection_line_box(
+    gr: &Graphics,
+    st: &StyledText,
+    l: &TextLayout,
+    base: FK,
+    line_h: f32,
+    ox: f32,
+    oy: f32,
+    from: i32,
+    to: i32,
+) -> Option<(f32, f32, f32, f32)> {
+    if l.lines.is_empty() {
+        return None;
+    }
+    let n = st.text.len() as i32;
+    let from = from.max(0).min(n);
+    let to = to.max(from).min(n);
+    let li = line_index_for_caret(l, from)
+        .max(0)
+        .min(l.lines.len() as i32 - 1) as usize;
+    let ln = &l.lines[li];
+    let cp = from.max(ln.start).min(ln.end);
+    let x1 = ox + measure_range(gr, st, ln.start, cp, base);
+    let end_pos = if to >= ln.start && to <= ln.end {
+        to.max(cp)
+    } else {
+        ln.end
+    };
+    let mut x2 = ox + measure_range(gr, st, ln.start, end_pos, base);
+    if x2 < x1 + SF(1.0) {
+        x2 = x1 + SF(1.0);
+    }
+    let y = oy + li as f32 * line_h;
+    Some((x1, x2, y, line_h))
+}
+
+fn text_block_selection_anchor(
+    gr: &Graphics,
+    idx: usize,
+    from: i32,
+    to: i32,
+) -> Option<(f32, f32, f32, f32)> {
+    if idx >= ed().doc.blocks.len() || !is_text_block(ed().doc.blocks[idx].block_type) {
+        return None;
+    }
+    let y_top = block_top_window_y(idx);
+    ensure_layout(idx, gr);
+    let e = ed();
+    let ox = e.content_x + e.layouts[idx].text_x;
+    let l = &e.layouts[idx];
+    let oy = y_top + l.top_pad;
+    selection_line_box(gr, &l.styled, &l.text, l.base, l.line_h, ox, oy, from, to)
+}
+
+fn mini_toolbar_anchor(gr: &Graphics) -> Option<(f32, f32, f32, f32)> {
+    if ed().whole_selected || ed().drag_selecting || ed().dragging_scroll {
+        return None;
+    }
+    ensure_layouts_size();
+    if ed().doc_sel.is_some() {
+        let (a, b) = doc_sel_range()?;
+        if (a.block, a.pos) >= (b.block, b.pos) {
+            return None;
+        }
+        let count = ed().doc.blocks.len() as i32;
+        let start_b = a.block.max(0);
+        let end_b = b.block.min(count - 1);
+        if start_b > end_b {
+            return None;
+        }
+        for bi in start_b..=end_b {
+            if bi as usize >= ed().doc.blocks.len() {
+                break;
+            }
+            if !is_text_block(ed().doc.blocks[bi as usize].block_type) {
+                continue;
+            }
+            let len = block_plain_u16(bi).len() as i32;
+            let from = if a.block == bi { a.pos } else { 0 };
+            let to = if b.block == bi { b.pos } else { len };
+            let from = from.max(0).min(len);
+            let to = to.max(0).min(len);
+            if to <= from {
+                continue;
+            }
+            if let Some(bx) = text_block_selection_anchor(gr, bi as usize, from, to) {
+                return Some(bx);
+            }
+        }
+        return None;
+    }
+    let target = ed().target;
+    if target == TARGET_BLOCK {
+        let n = ed().buf.text.len() as i32;
+        let a = ed().anchor.min(ed().caret).max(0).min(n);
+        let b = ed().anchor.max(ed().caret).max(0).min(n);
+        if b <= a {
+            return None;
+        }
+        let idx = ed().cur;
+        if idx >= ed().doc.blocks.len() || !is_text_block(ed().doc.blocks[idx].block_type) {
+            return None;
+        }
+        return text_block_selection_anchor(gr, idx, a, b);
+    }
+    if target == TARGET_CELL {
+        let n = ed().buf.text.len() as i32;
+        let a = ed().anchor.min(ed().caret).max(0).min(n);
+        let b = ed().anchor.max(ed().caret).max(0).min(n);
+        if b <= a {
+            return None;
+        }
+        let cur = ed().cur;
+        if cur >= ed().doc.blocks.len() || ed().doc.blocks[cur].block_type != BlockType::Table {
+            return None;
+        }
+        let y_top = block_top_window_y(cur);
+        ensure_layout(cur, gr);
+        let e = ed();
+        let l = &e.layouts[cur];
+        if l.table_cols <= 0 {
+            return None;
+        }
+        let mut r = if e.cell_row < 0 { 0 } else { e.cell_row + 1 };
+        if r < 0 || r as usize >= l.row_y.len() {
+            r = 0;
+        }
+        let c = e.cell_col.max(0).min(l.table_cols - 1);
+        let ci = (r * l.table_cols + c) as usize;
+        if ci >= l.cell_text.len() || ci >= l.cell_styled.len() {
+            return None;
+        }
+        let cell_x = e.content_x + c as f32 * l.col_w + SF(8.0);
+        let cell_y = y_top + l.table_top + l.row_y[r as usize] + SF(7.0);
+        let base = if r == 0 { FK::BodyBold } else { FK::Body };
+        return selection_line_box(
+            gr,
+            &l.cell_styled[ci],
+            &l.cell_text[ci],
+            base,
+            l.line_h,
+            cell_x,
+            cell_y,
+            a,
+            b,
+        );
+    }
+    None
+}
+
+fn draw_mini_toolbar(gr: &Graphics, win_w: i32, win_h: i32) {
+    let anchor = mini_toolbar_anchor(gr);
+    let (bw, bh, pad) = mini_toolbar_metrics();
+    let tw = pad * 2.0 + bw * MT_ITEMS.len() as f32;
+    let mut geom = MiniToolbarGeom::default();
+    if let Some((x1, x2, top, line_h)) = anchor {
+        let top_clip = content_top();
+        if top + line_h >= top_clip && top <= win_h as f32 {
+            let center = (x1 + x2) * 0.5;
+            let min_x = SF(8.0);
+            let max_x = (win_w as f32 - tw - SF(8.0)).max(min_x);
+            let mut x = center - tw * 0.5;
+            x = x.max(min_x).min(max_x);
+            let mut y = top - bh - SF(10.0);
+            if y < top_clip + SF(4.0) {
+                y = top + line_h + SF(8.0);
+            }
+            let min_y = top_clip + SF(4.0);
+            let max_y = (win_h as f32 - bh - SF(4.0)).max(min_y);
+            y = y.max(min_y).min(max_y);
+            geom = MiniToolbarGeom {
+                visible: true,
+                x,
+                y,
+                w: tw,
+                h: bh,
+            };
+        }
+    }
+    {
+        let e = ed();
+        e.mini_toolbar = geom;
+        if !geom.visible {
+            e.mini_toolbar_hover = 0;
+        }
+    }
+    if !geom.visible {
+        return;
+    }
+    fill_round(
+        gr,
+        &RectF::new(geom.x, geom.y + SF(2.0), geom.w, geom.h),
+        SF(10.0),
+        argb(26, 0, 0, 0),
+    );
+    fill_round(
+        gr,
+        &RectF::new(geom.x, geom.y, geom.w, geom.h),
+        SF(10.0),
+        col::WINDOW,
+    );
+    stroke_round(
+        gr,
+        &RectF::new(geom.x, geom.y, geom.w, geom.h),
+        SF(10.0),
+        col::HAIR,
+        SF(1.0),
+    );
+    let hover = ed().mini_toolbar_hover;
+    for i in 0..MT_ITEMS.len() {
+        let id = MT_ITEMS[i];
+        let r = mini_toolbar_button_rect(&geom, i);
+        if hover == id {
+            fill_round(
+                gr,
+                &RectF::new(
+                    r.X + SF(2.0),
+                    r.Y + SF(2.0),
+                    r.Width - SF(4.0),
+                    r.Height - SF(4.0),
+                ),
+                SF(7.0),
+                col::HOVER,
+            );
+        }
+        let cx = r.X + r.Width * 0.5;
+        let cy = r.Y + r.Height * 0.5;
+        match id {
+            MT_BOLD => draw_text(gr, "B", fonts().semi13, &r, col::TEXT, 1, false, true),
+            MT_ITALIC => draw_text(gr, "I", fonts().ui13, &r, col::TEXT, 1, false, true),
+            MT_STRIKE => {
+                draw_text(gr, "S", fonts().ui13, &r, col::TEXT, 1, false, true);
+                let pen = Pen::new(col::TEXT, SF(1.2));
+                let lw = SF(4.5);
+                gr.draw_line(&pen, cx - lw, cy + SF(1.0), cx + lw, cy + SF(1.0));
+            }
+            MT_CODE => draw_text(gr, "</>", fonts().ui11, &r, col::TEXT, 1, false, true),
+            MT_TEXT_COLOR => {
+                draw_text(
+                    gr,
+                    "A",
+                    fonts().semi13,
+                    &RectF::new(r.X, r.Y - SF(2.0), r.Width, r.Height),
+                    col::TEXT,
+                    1,
+                    false,
+                    true,
+                );
+                let bar = RectF::new(cx - SF(7.0), r.bottom() - SF(8.0), SF(14.0), SF(2.5));
+                fill_round(gr, &bar, SF(1.2), col::TEXT);
+            }
+            MT_BG_COLOR => {
+                let hi = RectF::new(r.X + SF(6.0), r.Y + SF(15.0), r.Width - SF(12.0), SF(11.0));
+                fill_round(gr, &hi, SF(3.0), argb(255, 255, 240, 160));
+                draw_text(gr, "A", fonts().semi13, &r, col::TEXT, 1, false, true);
+            }
+            MT_SIZE => draw_text(gr, "A\u{25BE}", fonts().ui11, &r, col::TEXT, 1, false, true),
+            _ => {}
+        }
+    }
+}
+
+fn mini_toolbar_click(hwnd: HWND, index: usize) {
+    if index >= MT_ITEMS.len() {
+        return;
+    }
+    match MT_ITEMS[index] {
+        MT_BOLD => toggle_char_style("bold"),
+        MT_ITALIC => toggle_char_style("italic"),
+        MT_STRIKE => toggle_char_style("strike"),
+        MT_CODE => toggle_char_style("code"),
+        MT_TEXT_COLOR => {
+            match crate::ui_color_dialog::pick_color(
+                "Text Color",
+                crate::ui_color_dialog::TEXT_COLOR_PALETTE,
+            ) {
+                Some(Some(c)) => set_selection_text_color(c),
+                Some(None) => set_selection_text_color(0),
+                None => {}
+            }
+        }
+        MT_BG_COLOR => {
+            match crate::ui_color_dialog::pick_color(
+                "Background Color",
+                crate::ui_color_dialog::BG_COLOR_PALETTE,
+            ) {
+                Some(Some(c)) => set_selection_bg_color(c),
+                Some(None) => set_selection_bg_color(0),
+                None => {}
+            }
+        }
+        MT_SIZE => {
+            let geom = ed().mini_toolbar;
+            let r = mini_toolbar_button_rect(&geom, index);
+            let mut pt = POINT {
+                x: (r.X + r.Width * 0.5) as i32,
+                y: r.bottom() as i32,
+            };
+            unsafe {
+                ClientToScreen(hwnd, &mut pt);
+                let menu = CreatePopupMenu();
+                append_menu_str(menu, MF_STRING, 1, "Default Size");
+                for (i, &size) in crate::FONT_SIZE_OPTIONS.iter().enumerate() {
+                    append_menu_str(menu, MF_STRING, 2 + i, &format!("{} px", size));
+                }
+                let cmd = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    std::ptr::null(),
+                );
+                DestroyMenu(menu);
+                if cmd == 1 {
+                    set_selection_font_size(0);
+                } else if cmd >= 2 {
+                    let i = (cmd - 2) as usize;
+                    if i < crate::FONT_SIZE_OPTIONS.len() {
+                        set_selection_font_size(crate::FONT_SIZE_OPTIONS[i]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    invalidate_editor();
 }
 
 pub fn paint_editor(hwnd: HWND, hdc: HDC) {
@@ -2625,6 +3045,7 @@ pub fn paint_editor(hwnd: HWND, hdc: HDC) {
             argb(90, 120, 120, 128),
         );
     }
+    draw_mini_toolbar(&gr, w, h);
     drop(gr);
     unsafe { crate::blend_transition_snapshot(hdc, false, w, h); }
 }
@@ -3531,9 +3952,7 @@ fn note_plain_text() -> String {
     while lines.last().map(|l| l.is_empty()).unwrap_or(false) {
         lines.pop();
     }
-    let title = e
-        .doc
-        .title
+    let title = inline_plain_text(&e.doc.title)
         .trim_end_matches(|c| c == '\r' || c == '\n')
         .to_string();
     let body = lines.join("\r\n");
@@ -4180,6 +4599,9 @@ fn convert_to_op(btype: BlockType) {
 
 fn inline_target_ok() -> bool {
     let e = ed();
+    if e.target == TARGET_TITLE {
+        return true;
+    }
     if e.target == TARGET_CELL {
         return e.cur < e.doc.blocks.len() && e.doc.blocks[e.cur].block_type == BlockType::Table;
     }
@@ -4198,18 +4620,26 @@ fn apply_doc_selection_style(apply: &dyn Fn(&mut StyledText, usize, usize)) -> b
     };
     sync_buf_to_doc();
     let count = ed().doc.blocks.len() as i32;
-    let start_b = a.block.max(0);
+    let start_b = a.block.max(-1);
     let end_b = b.block.min(count - 1);
-    if start_b > end_b || count <= 0 {
+    if start_b > end_b {
         return false;
     }
     let mut changed = false;
     for bi in start_b..=end_b {
-        let idx = bi as usize;
-        if !is_text_block(ed().doc.blocks[idx].block_type) {
-            continue;
-        }
-        let len = block_plain_u16(bi).len();
+        let orig_md = if bi < 0 {
+            ed().doc.title.clone()
+        } else {
+            let idx = bi as usize;
+            if idx >= ed().doc.blocks.len()
+                || !is_text_block(ed().doc.blocks[idx].block_type)
+            {
+                continue;
+            }
+            ed().doc.blocks[idx].text.clone()
+        };
+        let mut st = styled_from_markdown(&orig_md);
+        let len = st.text.len();
         let from = (if a.block == bi { a.pos } else { 0 }).max(0) as usize;
         let to = (if b.block == bi { b.pos } else { len as i32 }).max(0) as usize;
         let from = from.min(len);
@@ -4217,14 +4647,15 @@ fn apply_doc_selection_style(apply: &dyn Fn(&mut StyledText, usize, usize)) -> b
         if to <= from {
             continue;
         }
-        let mut st = styled_from_markdown(&ed().doc.blocks[idx].text);
-        if st.text.len() != len {
-            continue;
-        }
         apply(&mut st, from, to);
         let md = styled_to_markdown(&st);
-        if md != ed().doc.blocks[idx].text && ed().doc.set_text(idx, &md) {
-            changed = true;
+        if md != orig_md {
+            if bi < 0 {
+                ed().doc.set_title(&md);
+                changed = true;
+            } else if ed().doc.set_text(bi as usize, &md) {
+                changed = true;
+            }
         }
     }
     if changed {
@@ -5448,11 +5879,14 @@ fn delete_doc_selection() -> Option<DocPoint> {
     sync_buf_to_doc();
     let count = ed().doc.blocks.len() as i32;
     if a.block < 0 && b.block < 0 {
-        let mut t = to_utf16(&ed().doc.title);
-        let from = a.pos.max(0).min(t.len() as i32) as usize;
-        let to = b.pos.max(a.pos).min(t.len() as i32) as usize;
-        t.drain(from..to);
-        ed().doc.set_title(&wide_to_utf8(&t));
+        let st = styled_from_markdown(&ed().doc.title);
+        let len = st.text.len() as i32;
+        let from = a.pos.max(0).min(len) as usize;
+        let to = b.pos.max(a.pos).min(len) as usize;
+        let left = styled_slice(&st, 0, from as i32);
+        let right = styled_slice(&st, to as i32, len);
+        let md = format!("{}{}", styled_to_markdown(&left), styled_to_markdown(&right));
+        ed().doc.set_title(&md);
         let point = DocPoint { block: -1, pos: from as i32 };
         ed().doc_sel = None;
         ed().target = TARGET_NONE;
@@ -5463,16 +5897,16 @@ fn delete_doc_selection() -> Option<DocPoint> {
         return Some(point);
     }
     if a.block < 0 {
-        let mut t = to_utf16(&ed().doc.title);
-        let from = a.pos.max(0).min(t.len() as i32) as usize;
-        t.truncate(from);
-        ed().doc.set_title(&wide_to_utf8(&t));
+        let st = styled_from_markdown(&ed().doc.title);
+        let from = a.pos.max(0).min(st.text.len() as i32);
+        let left = styled_slice(&st, 0, from);
+        ed().doc.set_title(&styled_to_markdown(&left));
         invalidate_title();
     }
     let start_b = a.block.max(0);
     let end_b = b.block.min(count - 1);
     let point = if start_b > end_b || count <= 0 {
-        DocPoint { block: -1, pos: to_utf16(&ed().doc.title).len() as i32 }
+        DocPoint { block: -1, pos: layout_block_text(&ed().doc.title).len() as i32 }
     } else if start_b == end_b {
         let idx = start_b as usize;
         if is_atomic_block(ed().doc.blocks[idx].block_type) {
@@ -5698,6 +6132,21 @@ fn focus_hit_text(h: &EditorHit, _sg: &Graphics) {
 }
 
 fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
+    let mt = ed().mini_toolbar;
+    if mt.visible
+        && px as f32 >= mt.x
+        && px as f32 <= mt.x + mt.w
+        && py as f32 >= mt.y
+        && py as f32 <= mt.y + mt.h
+    {
+        unsafe {
+            SetFocus(hwnd);
+        }
+        if let Some(i) = mini_toolbar_hit(&mt, px, py) {
+            mini_toolbar_click(hwnd, i);
+        }
+        return;
+    }
     let shift = key_down(VK_SHIFT);
     let shift_anchor = if shift {
         current_selection_anchor_doc()
@@ -5894,6 +6343,15 @@ fn editor_on_lbutton_down(hwnd: HWND, px: i32, py: i32) {
 }
 
 fn editor_on_lbutton_dblclk(hwnd: HWND, px: i32, py: i32) {
+    let mt = ed().mini_toolbar;
+    if mt.visible
+        && px as f32 >= mt.x
+        && px as f32 <= mt.x + mt.w
+        && py as f32 >= mt.y
+        && py as f32 <= mt.y + mt.h
+    {
+        return;
+    }
     ed().whole_selected = false;
     ed().doc_sel = None;
     unsafe {
@@ -6044,6 +6502,18 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
         }
         return;
     }
+    let geom = ed().mini_toolbar;
+    let hov = if geom.visible {
+        mini_toolbar_hit(&geom, px, py)
+            .map(|i| MT_ITEMS[i])
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if hov != ed().mini_toolbar_hover {
+        ed().mini_toolbar_hover = hov;
+        invalidate_editor();
+    }
     let dr = done_rect();
     let hd = px as f32 >= dr.X
         && px as f32 <= dr.right()
@@ -6053,7 +6523,8 @@ fn editor_on_mouse_move(_hwnd: HWND, px: i32, py: i32) {
 }
 
 fn editor_on_lbutton_up(hwnd: HWND) {
-    if ed().drag_selecting || ed().dragging_scroll {
+    let was = ed().drag_selecting || ed().dragging_scroll;
+    if was {
         ed().drag_selecting = false;
         ed().dragging_scroll = false;
         unsafe {
@@ -6061,6 +6532,9 @@ fn editor_on_lbutton_up(hwnd: HWND) {
                 ReleaseCapture();
             }
         }
+    }
+    if was {
+        invalidate_editor();
     }
 }
 
@@ -6359,23 +6833,23 @@ fn editor_show_context_menu(hwnd: HWND, screen_pt: POINT) {
                 set_selection_font_size(crate::FONT_SIZE_OPTIONS[(n - 1021) as usize]);
             }
             1050 => {
-                if let Some(c) = crate::ui_color_dialog::pick_color(
+                match crate::ui_color_dialog::pick_color(
                     "Text Color",
                     crate::ui_color_dialog::TEXT_COLOR_PALETTE,
                 ) {
-                    set_selection_text_color(c);
-                } else {
-                    set_selection_text_color(0);
+                    Some(Some(c)) => set_selection_text_color(c),
+                    Some(None) => set_selection_text_color(0),
+                    None => {}
                 }
             }
             1051 => {
-                if let Some(c) = crate::ui_color_dialog::pick_color(
+                match crate::ui_color_dialog::pick_color(
                     "Background Color",
                     crate::ui_color_dialog::BG_COLOR_PALETTE,
                 ) {
-                    set_selection_bg_color(c);
-                } else {
-                    set_selection_bg_color(0);
+                    Some(Some(c)) => set_selection_bg_color(c),
+                    Some(None) => set_selection_bg_color(0),
+                    None => {}
                 }
             }
             _ => {}
@@ -6530,6 +7004,10 @@ pub unsafe extern "system" fn BlockEditorWndProc(
         }
         WM_MOUSELEAVE => {
             ed().tracking_mouse = false;
+            if ed().mini_toolbar_hover != 0 {
+                ed().mini_toolbar_hover = 0;
+                invalidate_editor();
+            }
             editor_set_hover_done(false);
             return 0;
         }

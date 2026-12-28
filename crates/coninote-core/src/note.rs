@@ -502,6 +502,15 @@ pub fn derive_title_from_body(body: &str, fallback: &str) -> String {
         }
         let line = trim_yaml(&line).to_string();
         if !line.is_empty() {
+            let plain = crate::block_doc::BlockDocument::inline_to_plain(&line);
+            if plain != line {
+                // Rich inline title: truncate by visible text length so the
+                // formatting tags stay intact.
+                if plain.len() > 80 {
+                    return crate::block_doc::BlockDocument::truncate_inline_markdown(&line, 80);
+                }
+                return line;
+            }
             if line.len() > 80 {
                 let mut end = 80;
                 while end > 0 && !line.is_char_boundary(end) {

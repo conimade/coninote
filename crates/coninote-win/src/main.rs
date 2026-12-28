@@ -17,7 +17,7 @@ use std::sync::Arc;
 use coninote_core::app_engine::{default_lan_port, UiNotifyCallback};
 use coninote_core::{
     classify_time_bucket, extract_snippet, format_relative_date, now_epoch_ms, time_bucket_label,
-    AppEngine, Note, PeerInfo, SyncStatus, TimeBucket,
+    AppEngine, BlockDocument, Note, PeerInfo, SyncStatus, TimeBucket,
 };
 
 use windows_sys::Win32::Foundation::{
@@ -65,7 +65,7 @@ use crate::ui::{
 };
 use crate::ui_block_editor::{
     block_editor_exec, block_editor_export, block_editor_focus_body_line, block_editor_focus_title,
-    block_editor_insert_image, block_editor_open, block_editor_reload,
+    block_editor_insert_image, block_editor_open, block_editor_reload, draw_note_list_title,
     BlockEditorWndProc,
 };
 use crate::ui_common::{
@@ -756,10 +756,9 @@ unsafe fn reload_data() {
                 return b.created_at.cmp(&a.created_at);
             }
             if sort_mode == 2 {
-                let c = a
-                    .title
+                let c = BlockDocument::inline_to_plain(&a.title)
                     .to_ascii_lowercase()
-                    .cmp(&b.title.to_ascii_lowercase());
+                    .cmp(&BlockDocument::inline_to_plain(&b.title).to_ascii_lowercase());
                 if c != std::cmp::Ordering::Equal {
                     return c;
                 }
@@ -2124,16 +2123,7 @@ unsafe fn draw_note_list(gr: &Graphics) {
         } else {
             row.note.title.clone()
         };
-        draw_text(
-            gr,
-            &nt,
-            fonts().semi14,
-            &RectF::new(tx, rr.Y + SF(7.0), tw, SF(22.0)),
-            col::TEXT,
-            0,
-            true,
-            true,
-        );
+        draw_note_list_title(gr, &nt, tx, rr.Y + SF(7.0), tw, SF(22.0));
         if row.note.locked {
             draw_icon(
                 gr,
@@ -2333,17 +2323,17 @@ unsafe fn handle_menu_cmd(cmd: i32) {
             run_editor_cmd("fontsize", &size.to_string());
         }
         CMD_TEXT_COLOR => {
-            if let Some(c) = crate::ui_color_dialog::pick_color("Text Color", crate::ui_color_dialog::TEXT_COLOR_PALETTE) {
-                run_editor_cmd("textcolor", &format!("#{:06X}", c & 0x00FF_FFFF));
-            } else {
-                run_editor_cmd("textcolor", "");
+            match crate::ui_color_dialog::pick_color("Text Color", crate::ui_color_dialog::TEXT_COLOR_PALETTE) {
+                Some(Some(c)) => run_editor_cmd("textcolor", &format!("#{:06X}", c & 0x00FF_FFFF)),
+                Some(None) => run_editor_cmd("textcolor", ""),
+                None => {}
             }
         }
         CMD_BG_COLOR => {
-            if let Some(c) = crate::ui_color_dialog::pick_color("Background Color", crate::ui_color_dialog::BG_COLOR_PALETTE) {
-                run_editor_cmd("bgcolor", &format!("#{:06X}", c & 0x00FF_FFFF));
-            } else {
-                run_editor_cmd("bgcolor", "");
+            match crate::ui_color_dialog::pick_color("Background Color", crate::ui_color_dialog::BG_COLOR_PALETTE) {
+                Some(Some(c)) => run_editor_cmd("bgcolor", &format!("#{:06X}", c & 0x00FF_FFFF)),
+                Some(None) => run_editor_cmd("bgcolor", ""),
+                None => {}
             }
         }
         CMD_FMT_CHECKLIST => run_editor_cmd("insert", "todo"),

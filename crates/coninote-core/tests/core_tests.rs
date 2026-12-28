@@ -478,3 +478,55 @@ fn test_lan_sync_same_clock_large_attachment_does_not_stall() {
     let _ = std::fs::remove_dir_all(&dir_a);
     let _ = std::fs::remove_dir_all(&dir_b);
 }
+
+#[test]
+fn test_rich_title_inline_roundtrip_and_legacy_compat() {
+    // Rich inline styling in the title must survive BlockDocument round-trips.
+    let md = "# [color=#FF0000]Red[/color] and [bg=#FFF3B0]marked[/bg] tail\n\nBody text";
+    let doc = BlockDocument::from_markdown(md);
+    assert_eq!(
+        doc.title,
+        "[color=#FF0000]Red[/color] and [bg=#FFF3B0]marked[/bg] tail"
+    );
+    assert_eq!(
+        BlockDocument::inline_to_plain(&doc.title),
+        "Red and marked tail"
+    );
+    let out = doc.to_markdown();
+    assert!(out.starts_with("# [color=#FF0000]Red[/color] and [bg=#FFF3B0]marked[/bg] tail\n"));
+    let doc2 = BlockDocument::from_markdown(&out);
+    assert_eq!(doc2.title, doc.title);
+    assert_eq!(doc2.to_markdown(), out);
+
+    // Legacy plain titles remain unchanged.
+    let legacy = BlockDocument::from_markdown("# C# Notes [WIP]\n\nBody");
+    assert_eq!(legacy.title, "C# Notes [WIP]");
+    assert_eq!(legacy.to_markdown(), "# C# Notes [WIP]\n\nBody\n");
+
+    // derive_title_from_body preserves title markup for persistence and
+    // truncates by visible text without cutting tags.
+    let styled = derive_title_from_body(
+        "# [color=#FF0000]Hello[/color] World\n\nrest",
+        "New Note",
+    );
+    assert_eq!(styled, "[color=#FF0000]Hello[/color] World");
+    let long = format!("# [color=#FF0000]{}[/color]\n", "a".repeat(120));
+    let derived = derive_title_from_body(&long, "New Note");
+    let plain = BlockDocument::inline_to_plain(&derived);
+    assert_eq!(plain.len(), 80);
+    assert!(derived.contains("[color=#FF0000]"));
+    assert!(derived.ends_with("[/color]"));
+
+    // Search and title lookup ignore inline styling tags.
+    let suffix = format!("rich_{}_{}", std::process::id(), now_epoch_ms());
+    let dir = std::env::temp_dir().join(format!("coninote_{}", suffix));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = NoteStore::new(&dir.to_string_lossy());
+    let mut n = store.create_note("Notes", "", "# Title\n\nplain body");
+    n.title = "[color=#FF0000]Crimson[/color] Title".to_string();
+    assert!(store.save_note(&n, false));
+    assert_eq!(store.list_notes("All Notes", "", "crimson", false).len(), 1);
+    assert_eq!(store.list_notes("All Notes", "", "ff0000", false).len(), 0);
+    assert!(store.find_note_by_title("crimson title").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}

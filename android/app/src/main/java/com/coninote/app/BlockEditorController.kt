@@ -114,6 +114,8 @@ internal class BlockEditorController(
     private var lastTouchY = 0f
     private var menuMode = MENU_NONE
     private var builtMenuMode = -1
+    private var lastTextColor = Color.parseColor("#1C1C1E")
+    private var lastBgColor = Color.parseColor("#FFF3B0")
     private var menuAnchorX = 0f
     private var menuAnchorY = 0f
     private var autoScrollDir = 0
@@ -181,6 +183,80 @@ internal class BlockEditorController(
         }
     }
 
+    private fun addFormatButton(
+        bar: LinearLayout,
+        label: String,
+        desc: String,
+        textSize: Float,
+        active: Boolean = false,
+        strike: Boolean = false,
+        bgColor: Int? = null,
+        underlineColor: Int? = null,
+        onClick: (View) -> Unit
+    ) {
+        val content: View = when {
+            underlineColor != null -> LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_HORIZONTAL
+                setPadding(dp(7), dp(6), dp(7), dp(4))
+                addView(TextView(activity).apply {
+                    text = label
+                    this.textSize = textSize
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                })
+                addView(View(activity).apply {
+                    background = roundedBg(underlineColor, 2f, Color.parseColor("#80FFFFFF"), 1f)
+                }, LinearLayout.LayoutParams(dp(15), dp(4)).apply { topMargin = dp(1) })
+            }
+            bgColor != null -> LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(3), 0, dp(3), 0)
+                addView(TextView(activity).apply {
+                    text = label
+                    this.textSize = textSize
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(ecText)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    setPadding(dp(5), dp(2), dp(5), dp(2))
+                    background = roundedBg(bgColor, 4f)
+                })
+            }
+            else -> FrameLayout(activity).apply {
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+                addView(TextView(activity).apply {
+                    text = label
+                    this.textSize = textSize
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    gravity = Gravity.CENTER
+                    includeFontPadding = false
+                    if (strike) paintFlags = paintFlags or Paint.STRIKE_THRU_TEXT_FLAG
+                }, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+            }
+        }
+        content.minimumWidth = dp(34)
+        content.minimumHeight = dp(34)
+        if (active && bgColor == null) {
+            content.background = roundedBg(Color.parseColor("#40FFFFFF"), 8f)
+        }
+        content.isClickable = true
+        content.contentDescription = desc
+        content.setOnClickListener { v -> onClick(v) }
+        bar.addView(content, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(38)))
+    }
+
+    private fun addBarSeparator(bar: LinearLayout) {
+        val sep = View(activity).apply { setBackgroundColor(Color.parseColor("#33FFFFFF")) }
+        bar.addView(sep, LinearLayout.LayoutParams(dp(1), dp(20)).apply {
+            setMargins(dp(3), dp(9), dp(3), dp(9))
+        })
+    }
+
     private fun rebuildFloatingMenu(mode: Int) {
         val bar = selectionBar
         bar.removeAllViews()
@@ -201,16 +277,111 @@ internal class BlockEditorController(
             bar.addView(tv)
         }
         if (mode == MENU_SELECTION) {
-            addBtn(R.string.edit_menu_copy) { copySelectionToClipboard() }
-            addBtn(R.string.edit_menu_cut) { cutSelectionToClipboard() }
-            addBtn(R.string.edit_menu_select_all) { selectAllText() }
-            addBtn(R.string.edit_menu_select) { keepSelectionForAdjust() }
+            // Word-style horizontal mini toolbar for the current selection.
+            addFormatButton(bar, "B", "Bold", 15f, active = selectionStyleActive("bold")) {
+                toggleCharStyle("bold")
+            }
+            addFormatButton(bar, "I", "Italic", 15f, active = selectionStyleActive("italic")) {
+                toggleCharStyle("italic")
+            }
+            addFormatButton(bar, "S", "Strikethrough", 14f, active = selectionStyleActive("strike"), strike = true) {
+                toggleCharStyle("strike")
+            }
+            addFormatButton(bar, "</>", "Inline Code", 11f, active = selectionStyleActive("code")) {
+                toggleCharStyle("code")
+            }
+            addFormatButton(bar, "A▾", "Font Size", 12f) {
+                showFloatingFontSizePicker()
+            }
+            addFormatButton(bar, "A", "Text Color", 15f, underlineColor = lastTextColor) {
+                showFloatingColorPicker("Text Color", textColorPalette()) { color ->
+                    lastTextColor = color ?: Color.parseColor("#1C1C1E")
+                    setSelectionTextColor(color)
+                }
+            }
+            addFormatButton(bar, "A", "Background Color", 14f, bgColor = lastBgColor) {
+                showFloatingColorPicker("Background Color", backgroundPalette()) { color ->
+                    lastBgColor = color ?: Color.parseColor("#FFF3B0")
+                    setSelectionBackgroundColor(color)
+                }
+            }
+            addBarSeparator(bar)
+            addFormatButton(bar, "⋯", "More", 18f) { anchor ->
+                showSelectionOverflow(anchor)
+            }
         } else {
             addBtn(R.string.edit_menu_paste) { pasteFromClipboard() }
             addBtn(R.string.edit_menu_select) { selectAtMenuAnchor() }
             addBtn(R.string.edit_menu_select_all) { selectAllText() }
         }
         builtMenuMode = mode
+    }
+
+    private fun textColorPalette(): List<Int> = listOf(
+        Color.parseColor("#1C1C1E"),
+        Color.parseColor("#8E8E93"),
+        Color.parseColor("#FF3B30"),
+        Color.parseColor("#FF9500"),
+        Color.parseColor("#E5A900"),
+        Color.parseColor("#34C759"),
+        Color.parseColor("#30B0C7"),
+        Color.parseColor("#007AFF"),
+        Color.parseColor("#5856D6"),
+        Color.parseColor("#AF52DE"),
+        Color.parseColor("#FF2D55")
+    )
+
+    private fun backgroundPalette(): List<Int> = listOf(
+        Color.parseColor("#FFF3B0"),
+        Color.parseColor("#FFE0B2"),
+        Color.parseColor("#FFCDD2"),
+        Color.parseColor("#F8BBD0"),
+        Color.parseColor("#E1BEE7"),
+        Color.parseColor("#BBDEFB"),
+        Color.parseColor("#B2EBF2"),
+        Color.parseColor("#C8E6C9"),
+        Color.parseColor("#F0F4C3"),
+        Color.parseColor("#E0E0E0")
+    )
+
+    private fun showFloatingColorPicker(title: String, colors: List<Int>, onPick: (Int?) -> Unit) {
+        val initial = if (title.contains("Background")) lastBgColor else lastTextColor
+        showConiColorPicker(activity, title, colors, initial, onPick)
+    }
+
+    private fun showFloatingFontSizePicker() {
+        val sizes = intArrayOf(12, 14, 16, 18, 20, 24, 28, 32, 40, 48)
+        val labels = Array(sizes.size + 1) { i -> if (i == 0) "Default Size" else "${sizes[i - 1]} sp" }
+        AlertDialog.Builder(activity)
+            .setTitle("Font Size")
+            .setItems(labels) { _, which ->
+                setSelectionFontSize(if (which == 0) 0 else sizes[which - 1])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSelectionOverflow(anchor: View) {
+        val popup = PopupMenu(activity, anchor)
+        popup.menu.add("Copy").setOnMenuItemClickListener {
+            hideFloatingMenu()
+            copySelectionToClipboard()
+            true
+        }
+        popup.menu.add("Cut").setOnMenuItemClickListener {
+            hideFloatingMenu()
+            cutSelectionToClipboard()
+            true
+        }
+        popup.menu.add("Select All").setOnMenuItemClickListener {
+            selectAllText()
+            true
+        }
+        popup.menu.add("Deselect").setOnMenuItemClickListener {
+            clearSelection()
+            true
+        }
+        popup.show()
     }
 
     private fun showFloatingMenu(mode: Int, anchorX: Float, anchorY: Float) {
@@ -553,9 +724,12 @@ internal class BlockEditorController(
         val pt = hitTestPoint(menuAnchorX, menuAnchorY)
         val target = pt.block
         if (target == -1) {
-            val pos = pt.pos.coerceIn(0, title.length)
-            title = title.substring(0, pos) + text.replace("\r\n", " ").replace('\n', ' ') + title.substring(pos)
-            NativeCore.blockDocumentSetTitle(title)
+            val ed = BlockMarkdown.buildEditable(title)
+            val pos = pt.pos.coerceIn(0, ed.length)
+            ed.insert(pos, text.replace("\r\n", " ").replace('\n', ' '))
+            val md = BlockMarkdown.serialize(ed)
+            title = md
+            NativeCore.blockDocumentSetTitle(md)
         } else if (target in blocks.indices && !isAtomicBlock(target)) {
             val b = blocks[target]
             val len = blockLength(target)
@@ -601,10 +775,12 @@ internal class BlockEditorController(
         val e = selEnd
         if (s == null || e == null || cmpDoc(s, e) >= 0) return
         if (s.block == -1) {
-            val titleEnd = if (e.block == -1) e.pos else title.length
-            val a = s.pos.coerceIn(0, title.length)
-            val z = titleEnd.coerceIn(a, title.length)
-            val newTitle = title.substring(0, a) + title.substring(z)
+            val ed = BlockMarkdown.buildEditable(title)
+            val titleEnd = if (e.block == -1) e.pos else ed.length
+            val a = s.pos.coerceIn(0, ed.length)
+            val z = titleEnd.coerceIn(a, ed.length)
+            ed.delete(a, z)
+            val newTitle = BlockMarkdown.serialize(ed)
             title = newTitle
             NativeCore.blockDocumentSetTitle(newTitle)
             if (e.block == -1) {
@@ -693,7 +869,7 @@ internal class BlockEditorController(
 
     fun selectAllText() {
         val last = blocks.indices.lastOrNull { blockLength(it) > 0 }
-        val hasTitle = title.isNotEmpty()
+        val hasTitle = blockLength(-1) > 0
         if (!hasTitle && last == null) {
             toast("Nothing to copy")
             return
@@ -706,7 +882,7 @@ internal class BlockEditorController(
         val e: DocPoint
         if (hasTitle) {
             s = DocPoint(-1, 0)
-            e = if (last != null) DocPoint(last, blockLength(last)) else DocPoint(-1, title.length)
+            e = if (last != null) DocPoint(last, blockLength(last)) else DocPoint(-1, blockLength(-1))
         } else {
             s = DocPoint(0, 0)
             e = DocPoint(last!!, blockLength(last))
@@ -834,7 +1010,7 @@ internal class BlockEditorController(
     }
 
     private fun selectableText(block: Int): String {
-        if (block < 0) return title
+        if (block < 0) return BlockMarkdown.buildEditable(title).toString()
         val b = blocks.getOrNull(block) ?: return ""
         return when (b.type) {
             "code", "math", "image" -> b.text
@@ -854,7 +1030,7 @@ internal class BlockEditorController(
         val endB = e.block
         for (bi in startB..endB) {
             if (bi >= blocks.size) break
-            if (bi < 0 && title.isEmpty()) continue
+            if (bi < 0 && blockLength(-1) == 0) continue
             val len = blockLength(bi)
             val full = if (bi < 0) true else {
                 val noStartCut = bi != s.block || s.pos <= 0
@@ -876,7 +1052,7 @@ internal class BlockEditorController(
 
     private fun blockCopyText(block: Int, full: Boolean, from: Int, to: Int): String {
         if (block < 0) {
-            val t = title
+            val t = BlockMarkdown.buildEditable(title).toString()
             val a = from.coerceIn(0, t.length)
             val z = to.coerceIn(a, t.length)
             return if (full) t else t.substring(a, z)
@@ -1015,7 +1191,9 @@ internal class BlockEditorController(
     private fun updateSelectionVisuals() {
         applySelectionToVisible()
         selectionOverlay.invalidate()
-        if (hasSelection()) {
+        if (hasSelection() && dragMode == SelectDrag.NONE) {
+            // Rebuild so toggled formatting states reflect the current selection.
+            builtMenuMode = -1
             val sp = handlePosition(true)
             showFloatingMenu(MENU_SELECTION, sp?.x ?: (recycler.width / 2f), sp?.y ?: (recycler.height / 2f))
         } else {
@@ -1305,7 +1483,7 @@ internal class BlockEditorController(
             lines.add(line)
         }
         while (lines.isNotEmpty() && lines.last().isEmpty()) lines.removeAt(lines.size - 1)
-        val t = title.trimEnd('\r', '\n')
+        val t = BlockMarkdown.plainInline(title).trimEnd('\r', '\n')
         val body = lines.joinToString("\r\n")
         return when {
             t.isEmpty() -> body
@@ -1522,6 +1700,15 @@ internal class BlockEditorController(
         if (ctx.suppress || readOnly) return
         val ed = edit.text ?: return
         val idx = ctx.blockIndex
+        if (idx == -1) {
+            val md = BlockMarkdown.serialize(ed)
+            if (title != md) {
+                title = md
+                NativeCore.blockDocumentSetTitle(md)
+                onContentChanged()
+            }
+            return
+        }
         if (idx !in blocks.indices) return
         if (ctx.isCell) {
             val md = BlockMarkdown.serialize(ed)
@@ -1772,15 +1959,35 @@ internal class BlockEditorController(
         }
     }
 
-    private fun forEachDocSelectionRange(action: (Editable, Int, Int) -> Boolean): Int {
-        val s = selStart ?: return 0
-        val e = selEnd ?: return 0
-        if (cmpDoc(s, e) >= 0) return 0
-        val startB = s.block.coerceAtLeast(0)
+    private fun updateTitleKeepingSelection(md: String) {
+        if (title == md) return
+        title = md
+        NativeCore.blockDocumentSetTitle(md)
+        val holder = recycler.findViewHolderForAdapterPosition(0) as? HeaderHolder
+        if (holder != null) {
+            holder.setTitleFromMarkdown(md)
+            applySelectionToHolder(holder)
+        }
+    }
+
+    private fun docSelectionRanges(): List<Triple<Int, Int, Int>> {
+        val s = selStart ?: return emptyList()
+        val e = selEnd ?: return emptyList()
+        if (cmpDoc(s, e) >= 0) return emptyList()
+        val startB = s.block.coerceAtLeast(-1)
         val endB = e.block.coerceAtMost(blocks.size - 1)
-        if (startB > endB) return 0
+        if (startB > endB) return emptyList()
         val ranges = ArrayList<Triple<Int, Int, Int>>()
         for (bi in startB..endB) {
+            if (bi < 0) {
+                val len = blockLength(-1)
+                val from = if (bi == s.block) s.pos else 0
+                val to = if (bi == e.block) e.pos else len
+                val a = from.coerceIn(0, len)
+                val z = to.coerceIn(a, len)
+                if (z > a) ranges.add(Triple(-1, a, z))
+                continue
+            }
             if (bi !in blocks.indices || !isFormattableBlock(blocks[bi].type)) continue
             val len = blockLength(bi)
             val from = if (bi == s.block) s.pos else 0
@@ -1789,16 +1996,41 @@ internal class BlockEditorController(
             val z = to.coerceIn(a, len)
             if (z > a) ranges.add(Triple(bi, a, z))
         }
+        return ranges
+    }
+
+    private fun selectionStyleActive(kind: String): Boolean {
+        val ranges = docSelectionRanges()
+        if (ranges.isEmpty()) return false
+        for ((bi, a, z) in ranges) {
+            val md = if (bi < 0) title else blocks.getOrNull(bi)?.text ?: return false
+            val ed = BlockMarkdown.buildEditable(md)
+            if (z > ed.length) return false
+            val ok = when (kind) {
+                "bold" -> allCovered(ed, a, z) { it is StyleSpan && (it.style and Typeface.BOLD) != 0 }
+                "italic" -> allCovered(ed, a, z) { it is StyleSpan && (it.style and Typeface.ITALIC) != 0 }
+                "strike" -> allCovered(ed, a, z) { it is StrikethroughSpan }
+                "code" -> allCovered(ed, a, z) { it is CodeSpan }
+                else -> false
+            }
+            if (!ok) return false
+        }
+        return true
+    }
+
+    private fun forEachDocSelectionRange(action: (Editable, Int, Int) -> Boolean): Int {
+        val ranges = docSelectionRanges()
         var matched = 0
         var changed = false
         for ((bi, a, z) in ranges) {
-            val b = blocks[bi]
-            val ed = BlockMarkdown.buildEditable(b.text)
+            val orig = if (bi < 0) title else blocks.getOrNull(bi)?.text ?: continue
+            val ed = BlockMarkdown.buildEditable(orig)
             if (!action(ed, a, z)) continue
             matched++
             val md = BlockMarkdown.serialize(ed)
-            if (md != b.text) {
-                updateBlockTextKeepingSelection(bi, md)
+            if (md != orig) {
+                if (bi < 0) updateTitleKeepingSelection(md)
+                else updateBlockTextKeepingSelection(bi, md)
                 changed = true
             }
         }
@@ -1806,6 +2038,10 @@ internal class BlockEditorController(
             onContentChanged()
             applySelectionToVisible()
             selectionOverlay.invalidate()
+            if (menuMode == MENU_SELECTION) {
+                builtMenuMode = -1
+                rebuildFloatingMenu(MENU_SELECTION)
+            }
             positionSelectionBar()
         }
         return matched
@@ -1817,7 +2053,7 @@ internal class BlockEditorController(
             return
         }
         if (hasSelection()) {
-            if (forEachDocSelectionRange(action) == 0) toast("Select body text first")
+            if (forEachDocSelectionRange(action) == 0) toast("Select text first")
             return
         }
         val edit = focusedEdit
@@ -2062,6 +2298,7 @@ internal class BlockEditorController(
     private inner class HeaderHolder : RecyclerView.ViewHolder(LinearLayout(activity)) {
         val titleEdit: BlockEditText
         private var suppress = false
+        private val ctx = EditContext().apply { blockIndex = -1 }
 
         init {
             val col = itemView as LinearLayout
@@ -2139,13 +2376,15 @@ internal class BlockEditorController(
             }
             col.addView(titleEdit, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             wireLongPress(titleEdit)
+            wireFocus(titleEdit, ctx)
             titleEdit.addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     if (suppress || readOnly) return
                     if (menuMode != MENU_NONE && menuMode != MENU_SELECTION) hideFloatingMenu()
-                    val t = s?.toString() ?: ""
+                    if (s == null) return
+                    val t = BlockMarkdown.serialize(s)
                     if (title == t) return
                     title = t
                     NativeCore.blockDocumentSetTitle(t)
@@ -2156,7 +2395,13 @@ internal class BlockEditorController(
 
         fun bind() {
             suppress = true
-            titleEdit.setText(title)
+            titleEdit.setText(BlockMarkdown.buildEditable(title))
+            suppress = false
+        }
+
+        fun setTitleFromMarkdown(md: String) {
+            suppress = true
+            titleEdit.setText(BlockMarkdown.buildEditable(md))
             suppress = false
         }
 

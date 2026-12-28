@@ -524,6 +524,7 @@ impl AppEngine {
             Some(n) => n,
             None => return "<html><body><p>Note not found.</p></body></html>".to_string(),
         };
+        let plain_title = crate::block_doc::BlockDocument::inline_to_plain(&n.title);
         if n.locked && !allow_locked {
             let opts = RenderOptions {
                 dark_mode,
@@ -533,7 +534,7 @@ impl AppEngine {
             };
             return render_markdown_to_html(
                 "# 🔒 Locked Note\n\nEnter your passcode to view and edit this note.",
-                &n.title,
+                &plain_title,
                 &opts,
             );
         }
@@ -555,7 +556,7 @@ impl AppEngine {
             }
             opts.remote_presence_banner = format!("Editing live with {}", names);
         }
-        render_markdown_to_html(&n.body, &n.title, &opts)
+        render_markdown_to_html(&n.body, &plain_title, &opts)
     }
 }
 

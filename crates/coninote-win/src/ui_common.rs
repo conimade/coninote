@@ -178,10 +178,8 @@ pub fn macos_timestamp(epoch_ms: i64) -> String {
 // ---------------- note title / body ----------------
 
 fn strip_title_markers(t: &str) -> String {
-    let mut s = t.replace("**", "");
-    s = s.replace("~~", "");
+    let mut s = coninote_core::BlockDocument::inline_to_plain(t);
     s = s.replace("++", "");
-    s = s.replace('`', "");
     trim_ascii(&s)
 }
 
